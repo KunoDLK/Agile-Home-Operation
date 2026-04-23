@@ -1009,6 +1009,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--out-csv", default="data/sim_2025_30min.csv")
     p.add_argument("--out-plots", default="outputs")
     p.add_argument(
+        "--no-pcm",
+        action="store_true",
+        help="Ignore pcm_tank in params: baseline thermostat + heat pump only (for comparison plots).",
+    )
+    p.add_argument(
         "--plot-rolling-steps",
         type=int,
         default=336,
@@ -1017,6 +1022,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = p.parse_args(argv)
 
     params = load_json(args.params)
+    if args.no_pcm:
+        params = {k: v for k, v in params.items() if k != "pcm_tank"}
     df = run_simulation(
         params=params,
         rated_motor_power_kw_default=args.rated_motor_kw_default,
