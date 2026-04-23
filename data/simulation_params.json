@@ -32,7 +32,7 @@
       "max_motor_power_percent": 100
     },
     "cop_map": {
-      "description": "COP as a 2D map of ambient temperature vs motor power percent. Fill with manufacturer data; simulator should interpolate bilinearly.",
+      "description": "COP as a 2D map of ambient temperature vs motor power percent. Extended for warm ambients and low part-load (still best-guess until manufacturer data). Simulator interpolates bilinearly and clamps outside the grid.",
       "inputs": {
         "t_ambient_c": "Outdoor air temperature (°C)",
         "motor_power_percent": "Compressor/motor power as % of rated motor power"
@@ -42,13 +42,18 @@
         "motor_power_percent": "%",
         "cop": "dimensionless"
       },
-      "t_ambient_c": [-5, 0, 7, 10],
-      "motor_power_percent": [30, 50, 75, 100],
+      "t_ambient_c": [-5, 0, 7, 10, 15, 20, 25, 30, 35],
+      "motor_power_percent": [5, 10, 30, 50, 75, 100],
       "cop": [
-        [2.2, 2.0, 1.8, 1.6],
-        [2.7, 2.5, 2.3, 2.1],
-        [3.6, 3.4, 3.1, 2.9],
-        [4.0, 3.8, 3.5, 3.2]
+        [2.6, 2.45, 2.2, 2.0, 1.8, 1.6],
+        [3.1, 2.95, 2.7, 2.5, 2.3, 2.1],
+        [4.0, 3.85, 3.6, 3.4, 3.1, 2.9],
+        [4.4, 4.25, 4.0, 3.8, 3.5, 3.2],
+        [4.9, 4.75, 4.5, 4.25, 3.95, 3.65],
+        [5.4, 5.25, 5.0, 4.75, 4.35, 4.0],
+        [5.9, 5.75, 5.5, 5.2, 4.75, 4.35],
+        [6.3, 6.15, 5.9, 5.55, 5.1, 4.7],
+        [6.6, 6.45, 6.2, 5.85, 5.4, 5.0]
       ]
     }
   }
