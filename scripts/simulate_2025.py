@@ -711,18 +711,37 @@ def save_plots(df: pd.DataFrame, out_dir: str, *, rolling_steps: int) -> None:
     fig.savefig(os.path.join(out_dir, "energy_and_cost.png"), dpi=150)
     plt.close(fig)
 
-    # Cumulative cost vs sorted Agile price (curve)
-    # Interprets: "how much spend has accumulated once prices reach this level" when
-    # walking intervals from cheapest to most expensive.
-    curve = df[["price_p_per_kwh", "cost_gbp"]].copy()
-    curve = curve.sort_values("price_p_per_kwh", ascending=True, kind="mergesort")
-    curve["cost_gbp_cum_sorted"] = curve["cost_gbp"].cumsum()
-    fig, ax = plt.subplots(figsize=(8, 5))
-    ax.plot(curve["price_p_per_kwh"], curve["cost_gbp_cum_sorted"], linewidth=1.5)
-    ax.set_title("Cumulative electricity cost vs sorted Agile price")
-    ax.set_xlabel("Agile price (p/kWh, inc VAT), sorted low → high")
-    ax.set_ylabel("Cumulative cost (£)")
+    # Total energy used at each integer Agile price (p/kWh inc VAT), with a smooth curve.
+    # We bin each 30-min interval to the nearest integer p/kWh and sum `elec_kwh`.
+    from scipy.interpolate import InterpolatedUnivariateSpline
+
+    tmp = df[["price_p_per_kwh", "elec_kwh"]].copy()
+    tmp["price_p_int"] = np.rint(tmp["price_p_per_kwh"]).astype(int)
+    agg = tmp.groupby("price_p_int", as_index=False)["elec_kwh"].sum().sort_values("price_p_int")
+
+    p_min = int(agg["price_p_int"].min())
+    p_max = int(agg["price_p_int"].max())
+    full_index = pd.DataFrame({"price_p_int": np.arange(p_min, p_max + 1, dtype=int)})
+    curve = full_index.merge(agg, on="price_p_int", how="left").fillna({"elec_kwh": 0.0})
+
+    xs = curve["price_p_int"].to_numpy(dtype=float)
+    ys = curve["elec_kwh"].to_numpy(dtype=float)
+
+    # Smooth curve through integer points (cubic spline on dense grid)
+    xs_fine = np.linspace(xs.min(), xs.max(), max(200, len(xs) * 8))
+    k = 3 if len(xs) > 3 else int(max(1, len(xs) - 1))
+    spl = InterpolatedUnivariateSpline(xs, ys, k=k)
+    ys_fine = spl(xs_fine)
+    ys_fine = np.maximum(ys_fine, 0.0)  # keep physically plausible after spline oscillation
+
+    fig, ax = plt.subplots(figsize=(9, 5))
+    ax.scatter(xs, ys, s=18, color="tab:blue", label="Total kWh at integer price", zorder=3)
+    ax.plot(xs_fine, ys_fine, color="tab:orange", linewidth=2.0, label="Smoothed curve", zorder=2)
+    ax.set_title("Total electricity use vs integer Agile price")
+    ax.set_xlabel("Agile price (p/kWh, inc VAT), rounded to nearest integer")
+    ax.set_ylabel("Total electricity used (kWh)")
     ax.grid(True, alpha=0.25)
+    ax.legend()
     fig.tight_layout()
     fig.savefig(os.path.join(out_dir, "price_vs_energy.png"), dpi=150)
     plt.close(fig)

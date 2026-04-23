@@ -91,7 +91,7 @@ Outputs:
 - `outputs/temperature.png`
 - `outputs/hp_and_cop.png`
 - `outputs/energy_and_cost.png`
-- `outputs/price_vs_energy.png` (cumulative cost vs sorted Agile price curve)
+- `outputs/price_vs_energy.png` (total kWh used at each integer Agile price + smoothed curve)
 - `outputs/pcm_state.png` (PCM temperature + latent state)
 - `outputs/pcm_mode.png` (controller mode over time)
 
@@ -103,7 +103,7 @@ Plot interpretation:
 
 - `outputs/hp_and_cop.png` shows **raw 30-minute** `hp_pct` and `COP`, plus a **rolling mean** line (default **336 steps ≈ 7 days**).
 - `outputs/temperature.png` and `outputs/energy_and_cost.png` are **not averaged** (they plot raw series; energy/cost plot is cumulative).
-- `outputs/price_vs_energy.png` is built by **sorting all half-hour intervals by increasing Agile price**, then plotting **cumulative** `cost_gbp` vs that sorted price. It answers: “how much of the year’s electricity spend is attributable to intervals priced below X p/kWh”.
+- `outputs/price_vs_energy.png` bins each half-hour interval to the **nearest integer** Agile `p/kWh` (inc VAT), sums **`elec_kwh`** for that integer price, plots those totals as points, then draws a **smoothed curve** through the points.
 
 ## PCM tank + price-aware control (experimental)
 
