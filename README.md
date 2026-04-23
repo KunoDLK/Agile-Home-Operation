@@ -79,16 +79,10 @@ Run:
 python scripts/simulate_2025.py
 ```
 
-Price-aware setpoint (uses Europe/London time, plans within 19–21°C):
+Optional plot smoothing (HP/COP chart only):
 
 ```bash
-python scripts/simulate_2025.py --price-aware
-```
-
-Compare baseline vs price-aware (prints total costs and writes the price-aware run to CSV/plots):
-
-```bash
-python scripts/simulate_2025.py --compare
+python scripts/simulate_2025.py --plot-rolling-steps 336
 ```
 
 Outputs:
@@ -97,9 +91,13 @@ Outputs:
 - `outputs/temperature.png`
 - `outputs/hp_and_cop.png`
 - `outputs/energy_and_cost.png`
-- `outputs/setpoint_and_price.png`
 
 Notes:
 
 - If `heat_pump.rated_motor_power_kw` is `null`, the simulator defaults to **3.0 kW** rated motor power. Set the real value in `data/simulation_params.json` when you know it.
+
+Plot interpretation:
+
+- `outputs/hp_and_cop.png` shows **raw 30-minute** `hp_pct` and `COP`, plus a **rolling mean** line (default **336 steps ≈ 7 days**).
+- `outputs/temperature.png` and `outputs/energy_and_cost.png` are **not averaged** (they plot raw series; energy/cost plot is cumulative).
 
