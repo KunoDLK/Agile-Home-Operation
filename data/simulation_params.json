@@ -36,7 +36,7 @@
     "initial_latent_soc": 0.5,
     "superheat": {
       "enabled": true,
-      "max_operating_temp_c": 65,
+      "max_operating_temp_c": 80,
       "cop_penalty_per_k_above_melt": 0.02
     },
     "tank_loss": {
@@ -56,10 +56,13 @@
     "mpc": {
       "timezone": "Europe/London",
       "next_day_release_local_hour": 16,
-      "pcm_charge_price_percentile": 0.25,
-      "pcm_discharge_price_percentile": 0.75,
-      "pcm_target_latent_soc": 0.85,
-      "pcm_min_latent_soc_to_discharge": 0.15,
+      "charge_policy": {
+        "high_price_quantile": 0.9,
+        "min_soc_after_high": 0.1,
+        "negative_price_superheat_boost": 1.35,
+        "charge_rank_gamma": 2.0,
+        "alloc_eps_j": 5000.0
+      },
       "overheat_penalty_gbp_per_k_above_set": 0.05
     }
   },

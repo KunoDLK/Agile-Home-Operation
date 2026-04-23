@@ -105,20 +105,34 @@ Plot interpretation:
 - `outputs/temperature.png` and `outputs/energy_and_cost.png` are **not averaged** (they plot raw series; energy/cost plot is cumulative).
 - `outputs/price_vs_energy.png` bins each half-hour interval to the **nearest integer** Agile `p/kWh` (inc VAT), sums **`cost_gbp`** for that integer price, plots those totals as points, then draws a **monotone smoothed curve (PCHIP)** through the points. The **sum of the discrete points** equals total annual electricity cost; the filled curve is a visual aid and should be very close to that total when integrated in £·(p/kWh) units, but the exact discrete sum remains the authoritative total.
 
-## PCM tank + price-aware control (experimental)
+## PCM tank + forecast-window charging planner (experimental)
 
-`data/simulation_params.json` includes a `pcm_tank` section (hydrated salt PCM, outside tank UA, discharge map, hydraulics limits, and `mpc` thresholds).
+`data/simulation_params.json` includes a `pcm_tank` section (hydrated salt PCM, outside tank UA, discharge map, hydraulics limits, superheat cap, and `mpc` rules).
 
-The simulator uses a simple rolling forecast of Agile prices with this local-time rule:
+The simulator uses a rolling forecast of Agile prices with this local-time rule:
 
 - **Before 16:00 Europe/London**: forecast window runs to **end of the current local day**
 - **At/after 16:00 Europe/London**: forecast window runs to **end of the next local day** (aligned with “next day prices appear at 4pm”)
 
+### Charging / discharge policy (MPC-lite)
+
+Within the forecast window each step:
+
+- Computes a **high-price threshold** as the configured quantile of forecast prices (`pcm_tank.mpc.charge_policy.high_price_quantile`, default **0.9**).
+- Finds contiguous **high-price segments** (`price >= threshold`).
+- For each high segment, estimates how low PCM **latent SOC** could fall if the house uses PCM for heat while indoor temperature is below setpoint (simple RC step using the same house heat capacity as the main simulation).
+- Converts the desired post-segment floor (`pcm_tank.mpc.charge_policy.min_soc_after_high`, default **0.10**) into a **latent-energy budget**, then **greedily allocates** that budget to the **cheapest non-high** half-hours in the window (preferring slots before the segment; falling back to any non-high slot if needed).
+- Maps **relative cheapness** within `{current price} ∪ forecast` into a **charge aggressiveness** curve (`charge_rank_gamma`, default **2**): cheaper prices push harder toward `pcm_charge_max_kw_th`, without shrinking below the planner’s allocated energy for that step.
+- If the **current** Agile price is **negative**, the planner adds an extra energy allocation controlled by `negative_price_superheat_boost` (default **1.35**) to encourage **superheat charging** toward `pcm_tank.superheat.max_operating_temp_c` (now **80°C** in the bundled params), subject to the HP modulation model.
+
 Controller modes (ordinal plot in `outputs/pcm_mode.png`):
 
 - `heat_house`: heat pump heats the house (same baseline thermostat logic)
-- `charge_pcm`: heat pump runs targeting PCM charge power (cheap intervals)
-- `discharge_pcm`: PCM delivers heat into the house (expensive intervals, only when the house needs heat)
+- `charge_pcm`: heat pump runs targeting PCM charge power on **planner-selected** charge slots (this is the only mode that may charge PCM even if `t_in_c >= t_set_c`)
+- `discharge_pcm`: PCM delivers heat into the house during **high-price** intervals, only when the house needs heat (`t_in_c < t_set_c`)
 
-The per-interval CSV includes PCM columns such as `pcm_mode`, `pcm_temp_c`, `pcm_latent_soc`, heat splits (`q_hp_to_house_w`, `q_hp_to_pcm_w`, `q_pcm_to_house_w`), and forecast diagnostics (`forecast_len`, threshold prices).
+The per-interval CSV includes PCM columns such as `pcm_mode`, `pcm_temp_c`, `pcm_latent_soc`, heat splits (`q_hp_to_house_w`, `q_hp_to_pcm_w`, `q_pcm_to_house_w`), and planner diagnostics:
+
+- `forecast_len`, `forecast_high_price_thr_p_per_kwh`
+- `pcm_planned_charge_energy_j`, `pcm_charge_frac` (meaningful when `pcm_mode == charge_pcm`)
 

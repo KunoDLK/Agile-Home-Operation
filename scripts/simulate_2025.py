@@ -171,7 +171,17 @@ def apply_pcm_energy(p: PcmParams, pcm: PcmState, q_in_w: float, dt_s: float) ->
                     pcm.temp_c = tm
                 continue
 
-            # remaining < 0 cooling solid
+            # remaining < 0: if we still have latent "liquid fraction" while subcooled,
+            # remove latent energy at Tm first (freeze), then cool the solid sensibly.
+            if pcm.latent_soc > 1e-12:
+                pcm.temp_c = tm
+                room_latent = cap_latent_j * max(0.0, pcm.latent_soc)
+                use = max(remaining, -room_latent)
+                pcm.latent_soc += use / cap_latent_j if cap_latent_j > 0 else 0.0
+                pcm.latent_soc = clamp(float(pcm.latent_soc), 0.0, 1.0)
+                remaining -= use
+                continue
+
             pcm.temp_c += remaining / (p.mass_kg * p.cp_solid_j_per_kg_k)
             remaining = 0.0
             continue
@@ -242,51 +252,245 @@ def forecast_horizon_end_local(local_ts, *, release_hour: int) -> Any:
     return eod + timedelta(days=1)
 
 
-def choose_pcm_mode(
+@dataclass(frozen=True)
+class PcmPlan:
+    mode: str  # off|heat_house|charge_pcm|discharge_pcm
+    charge_frac: float  # scales pcm_charge_max_w when mode==charge_pcm
+    high_price_thr_p_per_kwh: float
+    planned_charge_energy_j: float  # energy allocated to THIS step from planner
+
+
+def forecast_slice_indices(
+    *,
+    valid_from: np.ndarray,
+    cur_ts: pd.Timestamp,
+    dt_s: float,
+    horizon_end_local: pd.Timestamp,
+    tz: ZoneInfo,
+    n: int,
+) -> Tuple[int, int]:
+    horizon_end_utc = pd.Timestamp(horizon_end_local).tz_convert("UTC")
+    start_ns = np.datetime64(cur_ts.to_datetime64()) + np.timedelta64(int(dt_s * 1e9), "ns")
+    end_ns = np.datetime64(horizon_end_utc.to_datetime64())
+    j0 = int(np.searchsorted(valid_from, start_ns, side="left"))
+    j1 = int(np.searchsorted(valid_from, end_ns, side="right"))
+    j0 = int(clamp(j0, 0, max(0, n - 1)))
+    j1 = int(clamp(j1, 0, n))
+    return j0, j1
+
+
+def high_price_threshold_p_per_kwh(prices: List[float], q: float) -> float:
+    if not prices:
+        return float("inf")
+    return float(pd.Series(prices).quantile(float(q)))
+
+
+def find_high_segments(is_high: List[bool]) -> List[Tuple[int, int]]:
+    segs: List[Tuple[int, int]] = []
+    i = 0
+    while i < len(is_high):
+        if not is_high[i]:
+            i += 1
+            continue
+        j = i
+        while j < len(is_high) and is_high[j]:
+            j += 1
+        segs.append((i, j))
+        i = j
+    return segs
+
+
+def simulate_pcm_high_segment_energy(
+    *,
+    ppcm: PcmParams,
+    pcm0: PcmState,
+    hlc_w_per_k: float,
+    c_j_per_k: float,
+    t_set_c: float,
+    t_in_c: float,
+    t_outs: List[float],
+    dts: List[float],
+) -> Tuple[float, float]:
+    """
+    Returns (pcm_energy_removed_j, min_latent_soc) when discharging PCM to cover house
+    steady-state heat need during a high-price segment, using conservative Tin=Tset.
+    """
+    pcm = PcmState(temp_c=float(pcm0.temp_c), latent_soc=float(pcm0.latent_soc))
+    removed_j = 0.0
+    min_lat = float(pcm.latent_soc)
+    t_in = float(t_in_c)
+    c = max(1.0, float(c_j_per_k))
+
+    for t_out, dt in zip(t_outs, dts):
+        t_out_f = float(t_out)
+        dt_f = float(dt)
+        q_loss_house_w = hlc_w_per_k * (t_in - t_out_f)
+
+        # Mirror the simulator's high-price PCM policy: only discharge when the house is cold.
+        q_pcm = 0.0
+        if t_in < t_set_c:
+            q_need = min(
+                hlc_w_per_k * max(0.0, t_set_c - t_out_f),
+                max(0.0, q_loss_house_w),
+            )
+            scale = pcm_discharge_scale(ppcm, pcm.latent_soc)
+            q_cap = min(ppcm.pcm_discharge_max_w * scale, ppcm.house_delivery_max_w)
+            q_pcm = min(q_cap, q_need)
+
+        dq = q_pcm * dt_f
+        removed_j += dq
+        apply_pcm_energy(ppcm, pcm, -q_pcm, dt_f)
+        min_lat = min(min_lat, float(pcm.latent_soc))
+
+        q_in_house_w = q_pcm
+        t_in = t_in + ((q_in_house_w - q_loss_house_w) * dt_f) / c
+
+        # small ambient loss during segment (outside tank)
+        pcm_step_ambient_loss(ppcm, pcm, t_out_f, dt_f)
+
+    return float(removed_j), float(min_lat)
+
+
+def pcm_latent_energy_to_soc_j(ppcm: PcmParams, soc: float) -> float:
+    return float(soc) * pcm_latent_capacity_j(ppcm)
+
+
+def plan_pcm_action(
     *,
     pcm: PcmState,
     ppcm: PcmParams,
     mpc: Dict[str, Any],
+    policy: Dict[str, Any],
     t_set_c: float,
     t_in_c: float,
+    c_j_per_k: float,
+    cur_price: float,
+    cur_t_out: float,
+    cur_dt_s: float,
     forecast_prices: List[float],
     forecast_t_out: List[float],
-    forecast_needs_heat: List[bool],
-) -> str:
-    """
-    Returns one of: off, heat_house, charge_pcm, discharge_pcm
-    """
-    if not forecast_prices:
-        return "off"
+    forecast_dt_s: List[float],
+    hlc_w_per_k: float,
+) -> PcmPlan:
+    if not forecast_prices or not forecast_dt_s or len(forecast_prices) != len(forecast_dt_s):
+        return PcmPlan(mode="off", charge_frac=0.0, high_price_thr_p_per_kwh=float("nan"), planned_charge_energy_j=0.0)
 
-    charge_q = float(mpc.get("pcm_charge_price_percentile", 0.25))
-    discharge_q = float(mpc.get("pcm_discharge_price_percentile", 0.75))
-    cheap_thr = float(pd.Series(forecast_prices).quantile(charge_q))
-    expensive_thr = float(pd.Series(forecast_prices).quantile(discharge_q))
+    high_q = float(policy.get("high_price_quantile", 0.9))
+    min_soc_after = float(policy.get("min_soc_after_high", 0.10))
+    neg_boost = float(policy.get("negative_price_superheat_boost", 1.35))
+    rank_gamma = float(policy.get("charge_rank_gamma", 2.0))
+    alloc_eps = float(policy.get("alloc_eps_j", 5000.0))
 
-    target_soc = float(mpc.get("pcm_target_latent_soc", 0.85))
-    min_soc_dis = float(mpc.get("pcm_min_latent_soc_to_discharge", 0.15))
+    thr = high_price_threshold_p_per_kwh(forecast_prices, high_q)
+    is_high = [float(p) >= thr for p in forecast_prices]
+    segs = find_high_segments(is_high)
 
-    any_need = any(forecast_needs_heat)
+    n = len(forecast_prices)
+    alloc = [0.0 for _ in range(n)]
 
-    # Discharge if expensive ahead and we have enough stored latent-ish energy
-    if (
-        t_in_c < t_set_c
-        and pcm.latent_soc >= min_soc_dis
-        and float(forecast_prices[0]) >= expensive_thr
-        and any_need
-    ):
-        return "discharge_pcm"
+    cap_latent = pcm_latent_capacity_j(ppcm)
+    e_min_after = min_soc_after * cap_latent
 
-    # Charge if cheap now and not already full
-    if t_in_c < t_set_c and pcm.latent_soc < target_soc and float(forecast_prices[0]) <= cheap_thr:
-        return "charge_pcm"
+    for a, b in segs:
+        t_out_seg = forecast_t_out[a:b]
+        dt_seg = forecast_dt_s[a:b]
+        _removed_j, min_lat = simulate_pcm_high_segment_energy(
+            ppcm=ppcm,
+            pcm0=pcm,
+            hlc_w_per_k=hlc_w_per_k,
+            c_j_per_k=c_j_per_k,
+            t_set_c=t_set_c,
+            t_in_c=t_in_c,
+            t_outs=t_out_seg,
+            dts=dt_seg,
+        )
 
-    # Otherwise fall back to house heating rule handled by caller
+        e_end = pcm_latent_energy_to_soc_j(ppcm, min_lat)
+        need_j = max(0.0, e_min_after - e_end)
+
+        # Candidate charge slots before this high segment (within forecast window)
+        cand = [k for k in range(0, a) if not is_high[k]]
+        if not cand:
+            cand = [k for k in range(0, n) if not is_high[k]]
+
+        cand.sort(key=lambda k: float(forecast_prices[k]))
+        ci = 0
+        while need_j > alloc_eps and ci < len(cand):
+            k = cand[ci]
+            dt_k = float(forecast_dt_s[k])
+            max_j = float(ppcm.pcm_charge_max_w) * dt_k
+            room = max(0.0, max_j - float(alloc[k]))
+            if room <= 0.0:
+                ci += 1
+                continue
+            # Fill remaining bucket capacity even if smaller than alloc_eps (otherwise we can get stuck).
+            chunk = min(need_j, room)
+            if chunk <= 0.0:
+                ci += 1
+                continue
+            alloc[k] += chunk
+            need_j -= chunk
+            if room - chunk <= 1e-9:
+                ci += 1
+
+    # Opportunistic superheat "dump" on negative prices (doesn't depend on high-price segments).
+    if float(cur_price) < 0 and n > 0:
+        boost = max(1.0, float(neg_boost))
+        extra = max(0.0, (boost - 1.0)) * float(ppcm.pcm_charge_max_w) * float(cur_dt_s)
+        if extra > 0.0:
+            neg_idx = [k for k in range(n) if float(forecast_prices[k]) < 0.0]
+            neg_idx.sort(key=lambda k: float(forecast_prices[k]))
+            pool = [0] + neg_idx
+            pi = 0
+            while extra > 1e-9 and pi < len(pool):
+                k = pool[pi]
+                dt_k = float(cur_dt_s) if k == 0 else float(forecast_dt_s[k])
+                max_j = float(ppcm.pcm_charge_max_w) * dt_k
+                room = max(0.0, max_j - float(alloc[k]))
+                if room <= 0.0:
+                    pi += 1
+                    continue
+                chunk = min(extra, room)
+                alloc[k] += chunk
+                extra -= chunk
+                if room - chunk <= 1e-9:
+                    pi += 1
+
+    # Price-shaped intensity for CURRENT step (index 0): cheaper -> higher charge_frac
+    prices_all = [float(cur_price)] + [float(p) for p in forecast_prices]
+    p_min = min(prices_all)
+    p_max = max(prices_all)
+    if p_max - p_min <= 1e-9:
+        charge_rank = 1.0
+    else:
+        w = (p_max - float(cur_price)) / (p_max - p_min)
+        charge_rank = float(w**rank_gamma)
+    if float(cur_price) < 0:
+        charge_rank = min(1.0, charge_rank * neg_boost)
+
+    planned_j = float(alloc[0]) if alloc else 0.0
+    max_step_j = float(ppcm.pcm_charge_max_w) * float(cur_dt_s)
+
+    if planned_j > alloc_eps:
+        # Planner allocates latent energy requirements in Joules; honor that delivery first.
+        # `charge_rank` biases upward on cheap intervals (without shrinking below the planned energy).
+        energy_frac = clamp(planned_j / max_step_j, 0.0, 1.0)
+        charge_frac = clamp(energy_frac * max(1.0, charge_rank), 0.0, 1.0)
+        return PcmPlan(
+            mode="charge_pcm",
+            charge_frac=float(charge_frac),
+            high_price_thr_p_per_kwh=float(thr),
+            planned_charge_energy_j=float(planned_j),
+        )
+
+    # Discharge during high-price periods when house needs heat
+    if float(cur_price) >= thr and t_in_c < t_set_c:
+        return PcmPlan(mode="discharge_pcm", charge_frac=0.0, high_price_thr_p_per_kwh=float(thr), planned_charge_energy_j=0.0)
+
     if t_in_c < t_set_c:
-        return "heat_house"
+        return PcmPlan(mode="heat_house", charge_frac=0.0, high_price_thr_p_per_kwh=float(thr), planned_charge_energy_j=0.0)
 
-    return "off"
+    return PcmPlan(mode="off", charge_frac=0.0, high_price_thr_p_per_kwh=float(thr), planned_charge_energy_j=0.0)
 
 
 def load_temperature(path: str) -> pd.DataFrame:
@@ -458,6 +662,8 @@ def run_simulation(
         missing = int(df["price_p_per_kwh"].isna().sum())
         raise ValueError(f"Missing price for {missing} temperature intervals (timestamp join mismatch)")
 
+    dt_arr = df["dt_s"].to_numpy(dtype=float)
+
     if using_default_motor_power:
         print(
             f"NOTE: params heat_pump.rated_motor_power_kw is null; using default {rated_motor_power_kw:.3g} kW. "
@@ -488,41 +694,48 @@ def run_simulation(
 
         mode = "heat_house"
         forecast_len = 0
-        cheap_thr = float("nan")
-        expensive_thr = float("nan")
+        forecast_high_thr = float("nan")
+        pcm_charge_frac = float("nan")
+        pcm_planned_charge_j = float("nan")
 
         if pcm_enabled and pcm_params is not None and tz is not None:
             local_ts = r.valid_from_utc.tz_convert(tz)
             horizon_end = forecast_horizon_end_local(local_ts, release_hour=release_hour)
 
-            # future intervals in [next_step, horizon_end)
-            start_ns = np.datetime64(r.valid_from_utc.to_datetime64()) + np.timedelta64(int(dt_s * 1e9), "ns")
-            end_ns = np.datetime64(pd.Timestamp(horizon_end).tz_convert("UTC").to_datetime64())
-            j0 = int(np.searchsorted(valid_from, start_ns, side="left"))
-            j1 = int(np.searchsorted(valid_from, end_ns, side="right"))
-            j0 = clamp(j0, 0, len(df) - 1)
-            j1 = clamp(j1, 0, len(df))
+            j0, j1 = forecast_slice_indices(
+                valid_from=valid_from,
+                cur_ts=r.valid_from_utc,
+                dt_s=dt_s,
+                horizon_end_local=horizon_end,
+                tz=tz,
+                n=len(df),
+            )
             forecast_prices = prices[j0:j1].tolist() if j0 < j1 else []
             forecast_t_out = t_out_arr[j0:j1].tolist() if j0 < j1 else []
-            forecast_needs_heat = [float(t) < t_set_c for t in forecast_t_out] if forecast_t_out else []
+            forecast_dt_s = dt_arr[j0:j1].tolist() if j0 < j1 else []
             forecast_len = int(len(forecast_prices))
 
-            if forecast_prices:
-                cheap_thr = float(pd.Series(forecast_prices).quantile(float(pcm_mpc.get("pcm_charge_price_percentile", 0.25))))
-                expensive_thr = float(
-                    pd.Series(forecast_prices).quantile(float(pcm_mpc.get("pcm_discharge_price_percentile", 0.75)))
-                )
-
-            mode = choose_pcm_mode(
+            policy = pcm_mpc.get("charge_policy", {}) or {}
+            plan = plan_pcm_action(
                 pcm=pcm,
                 ppcm=pcm_params,
                 mpc=pcm_mpc,
+                policy=policy if isinstance(policy, dict) else {},
                 t_set_c=t_set_c,
                 t_in_c=t_in,
+                c_j_per_k=c_j_per_k,
+                cur_price=price_p,
+                cur_t_out=t_out,
+                cur_dt_s=dt_s,
                 forecast_prices=forecast_prices,
                 forecast_t_out=forecast_t_out,
-                forecast_needs_heat=forecast_needs_heat,
+                forecast_dt_s=forecast_dt_s,
+                hlc_w_per_k=hlc_w_per_k,
             )
+            mode = plan.mode
+            forecast_high_thr = float(plan.high_price_thr_p_per_kwh)
+            pcm_charge_frac = float(plan.charge_frac) if plan.mode == "charge_pcm" else float("nan")
+            pcm_planned_charge_j = float(plan.planned_charge_energy_j) if plan.mode == "charge_pcm" else float("nan")
 
         # Tank ambient loss always applied on PCM (even if HP off)
         q_pcm_loss_w = 0.0
@@ -571,7 +784,9 @@ def run_simulation(
                 q_hp_to_pcm_w = 0.0
 
         elif mode == "charge_pcm" and pcm_enabled and pcm_params is not None:
-            target_heat_kw = pcm_params.pcm_charge_max_w / 1000.0
+            cf = pcm_charge_frac if pcm_charge_frac == pcm_charge_frac else 0.0  # nan -> 0
+            cf = clamp(float(cf), 0.0, 1.0)
+            target_heat_kw = (pcm_params.pcm_charge_max_w / 1000.0) * cf
             hp_pct, hp_pct_cmd, duty, cop = solve_hp_for_target_heat_kw(
                 grid=grid,
                 t_out_c=t_out,
@@ -588,7 +803,8 @@ def run_simulation(
             cop = float(cop0)
             heat_kw = motor_kw * cop
             q_hp_total_w = heat_kw * 1000.0
-            q_hp_to_pcm_w = min(q_hp_total_w, pcm_params.pcm_charge_max_w)
+            q_cap_pcm = pcm_params.pcm_charge_max_w * cf
+            q_hp_to_pcm_w = min(q_hp_total_w, q_cap_pcm)
             q_hp_to_house_w = max(0.0, q_hp_total_w - q_hp_to_pcm_w)
 
         elif mode == "discharge_pcm" and pcm_enabled and pcm_params is not None:
@@ -621,8 +837,11 @@ def run_simulation(
                 "pcm_latent_soc": float(pcm.latent_soc) if pcm_enabled else float("nan"),
                 "pcm_loss_w": float(q_pcm_loss_w) if pcm_enabled else float("nan"),
                 "forecast_len": int(forecast_len) if pcm_enabled else 0,
-                "forecast_cheap_thr_p_per_kwh": cheap_thr if pcm_enabled else float("nan"),
-                "forecast_expensive_thr_p_per_kwh": expensive_thr if pcm_enabled else float("nan"),
+                "forecast_high_price_thr_p_per_kwh": forecast_high_thr if pcm_enabled else float("nan"),
+                "pcm_charge_frac": pcm_charge_frac if pcm_enabled else float("nan"),
+                "pcm_planned_charge_energy_j": pcm_planned_charge_j if pcm_enabled else float("nan"),
+                "forecast_cheap_thr_p_per_kwh": float("nan"),
+                "forecast_expensive_thr_p_per_kwh": float("nan"),
                 "q_hp_to_house_w": float(q_hp_to_house_w),
                 "q_hp_to_pcm_w": float(q_hp_to_pcm_w),
                 "q_pcm_to_house_w": float(q_pcm_to_house_w),
