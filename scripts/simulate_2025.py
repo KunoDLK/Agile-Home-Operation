@@ -269,8 +269,13 @@ def forecast_slice_indices(
     tz: ZoneInfo,
     n: int,
 ) -> Tuple[int, int]:
+    _ = dt_s  # kept for API symmetry with simulation step duration; window starts at cur_ts
     horizon_end_utc = pd.Timestamp(horizon_end_local).tz_convert("UTC")
-    start_ns = np.datetime64(cur_ts.to_datetime64()) + np.timedelta64(int(dt_s * 1e9), "ns")
+    # Include the **current** interval as index 0 so planner `alloc[0]` matches this step's
+    # Agile price (`cur_ts` row). Starting at cur_ts+dt would shift allocations by one
+    # half-hour and could trigger `charge_pcm` at expensive prices while energy was meant
+    # for a cheaper upcoming slot.
+    start_ns = np.datetime64(cur_ts.to_datetime64())
     end_ns = np.datetime64(horizon_end_utc.to_datetime64())
     j0 = int(np.searchsorted(valid_from, start_ns, side="left"))
     j1 = int(np.searchsorted(valid_from, end_ns, side="right"))
