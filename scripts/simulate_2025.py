@@ -3,11 +3,19 @@ from __future__ import annotations
 import argparse
 import json
 import os
+from bisect import bisect_right
 from dataclasses import dataclass
+from datetime import timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
 import matplotlib.pyplot as plt
+import numpy as np
 import pandas as pd
+
+try:
+    from zoneinfo import ZoneInfo
+except Exception:  # pragma: no cover
+    ZoneInfo = None  # type: ignore
 
 
 @dataclass(frozen=True)
@@ -76,6 +84,209 @@ def bilinear_cop(grid: CopGrid, *, t_ambient_c: float, motor_power_percent: floa
     z0 = z00 * (1 - ty) + z01 * ty
     z1 = z10 * (1 - ty) + z11 * ty
     return float(z0 * (1 - tx) + z1 * tx)
+
+
+def interp1d(xs: List[float], ys: List[float], x: float) -> float:
+    if len(xs) != len(ys) or not xs:
+        raise ValueError("interp1d requires equal non-empty arrays")
+    x = float(x)
+    if x <= xs[0]:
+        return float(ys[0])
+    if x >= xs[-1]:
+        return float(ys[-1])
+    i = bisect_right(xs, x) - 1
+    x0, x1 = xs[i], xs[i + 1]
+    y0, y1 = ys[i], ys[i + 1]
+    t = 0.0 if x1 == x0 else (x - x0) / (x1 - x0)
+    return float(y0 * (1 - t) + y1 * t)
+
+
+@dataclass
+class PcmState:
+    temp_c: float
+    latent_soc: float  # 0=solid at/ below melt band, 1=liquid at/ above melt band, (0,1)=melting at Tm
+
+
+@dataclass(frozen=True)
+class PcmParams:
+    mass_kg: float
+    melt_point_c: float
+    latent_j_per_kg: float
+    cp_solid_j_per_kg_k: float
+    cp_liquid_j_per_kg_k: float
+    ua_w_per_k: float
+    pcm_charge_max_w: float
+    pcm_discharge_max_w: float
+    house_delivery_max_w: float
+    coolant_pump_w: float
+    discharge_soc: List[float]
+    discharge_scale: List[float]
+    superheat_enabled: bool
+    max_operating_temp_c: float
+    cop_penalty_per_k_above_melt: float
+
+
+def pcm_latent_capacity_j(p: PcmParams) -> float:
+    return p.mass_kg * p.latent_j_per_kg
+
+
+def pcm_discharge_scale(p: PcmParams, latent_soc: float) -> float:
+    return interp1d(p.discharge_soc, p.discharge_scale, latent_soc)
+
+
+def apply_pcm_energy(p: PcmParams, pcm: PcmState, q_in_w: float, dt_s: float) -> None:
+    """
+    Add `q_in_w` (W) into PCM bulk for `dt_s` seconds, updating temp + latent_soc.
+    Positive q adds energy; negative q removes energy.
+    """
+    dq_j = q_in_w * dt_s
+    if dq_j == 0:
+        return
+
+    tm = p.melt_point_c
+    cap_latent_j = pcm_latent_capacity_j(p)
+
+    def sensible_cap_below_tm() -> float:
+        # energy to warm solid from current temp to tm (not including latent)
+        if pcm.temp_c >= tm:
+            return 0.0
+        return p.mass_kg * p.cp_solid_j_per_kg_k * max(0.0, tm - pcm.temp_c)
+
+    def sensible_cap_above_tm() -> float:
+        # energy to cool liquid from current temp down to tm (not including latent)
+        if pcm.temp_c <= tm:
+            return 0.0
+        return p.mass_kg * p.cp_liquid_j_per_kg_k * max(0.0, pcm.temp_c - tm)
+
+    remaining = dq_j
+
+    while abs(remaining) > 1e-9:
+        if pcm.temp_c < tm:
+            cap = sensible_cap_below_tm()
+            if remaining > 0:
+                use = min(remaining, cap)
+                pcm.temp_c += use / (p.mass_kg * p.cp_solid_j_per_kg_k)
+                remaining -= use
+                if remaining > 0 and pcm.temp_c >= tm - 1e-12:
+                    pcm.temp_c = tm
+                continue
+
+            # remaining < 0 cooling solid
+            pcm.temp_c += remaining / (p.mass_kg * p.cp_solid_j_per_kg_k)
+            remaining = 0.0
+            continue
+
+        if pcm.temp_c > tm:
+            cap = sensible_cap_above_tm()
+            if remaining < 0:
+                use = max(remaining, -cap)
+                pcm.temp_c += use / (p.mass_kg * p.cp_liquid_j_per_kg_k)
+                remaining -= use
+                if remaining < 0 and pcm.temp_c <= tm + 1e-12:
+                    pcm.temp_c = tm
+                continue
+
+            # remaining > 0 superheating liquid
+            pcm.temp_c += remaining / (p.mass_kg * p.cp_liquid_j_per_kg_k)
+            remaining = 0.0
+            continue
+
+        # pcm.temp_c == tm
+        if remaining > 0:
+            room_latent = cap_latent_j * max(0.0, 1.0 - pcm.latent_soc)
+            use = min(remaining, room_latent)
+            pcm.latent_soc += use / cap_latent_j if cap_latent_j > 0 else 0.0
+            pcm.latent_soc = clamp(float(pcm.latent_soc), 0.0, 1.0)
+            remaining -= use
+            if remaining > 0:
+                # melt complete -> superheat liquid
+                pcm.temp_c = tm + remaining / (p.mass_kg * p.cp_liquid_j_per_kg_k)
+                pcm.latent_soc = 1.0
+                remaining = 0.0
+            continue
+
+        # remaining < 0 at tm: freeze latent first
+        room_latent = cap_latent_j * max(0.0, pcm.latent_soc)
+        use = max(remaining, -room_latent)
+        pcm.latent_soc += use / cap_latent_j if cap_latent_j > 0 else 0.0
+        pcm.latent_soc = clamp(float(pcm.latent_soc), 0.0, 1.0)
+        remaining -= use
+        if remaining < 0:
+            pcm.temp_c = tm + remaining / (p.mass_kg * p.cp_solid_j_per_kg_k)
+            remaining = 0.0
+        continue
+
+
+def pcm_step_ambient_loss(p: PcmParams, pcm: PcmState, t_out_c: float, dt_s: float) -> float:
+    q_loss_w = p.ua_w_per_k * (pcm.temp_c - t_out_c)
+    apply_pcm_energy(p, pcm, -q_loss_w, dt_s)
+    return float(q_loss_w)
+
+
+def forecast_horizon_end_local(local_ts, *, release_hour: int) -> Any:
+    """
+    local_ts: pandas.Timestamp tz-aware in Europe/London
+    Rule:
+    - before release_hour: horizon end is end of current local day
+    - at/after release_hour: horizon end is end of next local day
+    """
+    if local_ts.tz is None:
+        raise ValueError("local_ts must be tz-aware")
+
+    sod = local_ts.normalize()
+    eod = sod + timedelta(days=1)
+    release_today = sod + timedelta(hours=int(release_hour))
+
+    if local_ts.hour < int(release_hour):
+        return eod
+    return eod + timedelta(days=1)
+
+
+def choose_pcm_mode(
+    *,
+    pcm: PcmState,
+    ppcm: PcmParams,
+    mpc: Dict[str, Any],
+    t_set_c: float,
+    t_in_c: float,
+    forecast_prices: List[float],
+    forecast_t_out: List[float],
+    forecast_needs_heat: List[bool],
+) -> str:
+    """
+    Returns one of: off, heat_house, charge_pcm, discharge_pcm
+    """
+    if not forecast_prices:
+        return "off"
+
+    charge_q = float(mpc.get("pcm_charge_price_percentile", 0.25))
+    discharge_q = float(mpc.get("pcm_discharge_price_percentile", 0.75))
+    cheap_thr = float(pd.Series(forecast_prices).quantile(charge_q))
+    expensive_thr = float(pd.Series(forecast_prices).quantile(discharge_q))
+
+    target_soc = float(mpc.get("pcm_target_latent_soc", 0.85))
+    min_soc_dis = float(mpc.get("pcm_min_latent_soc_to_discharge", 0.15))
+
+    any_need = any(forecast_needs_heat)
+
+    # Discharge if expensive ahead and we have enough stored latent-ish energy
+    if (
+        t_in_c < t_set_c
+        and pcm.latent_soc >= min_soc_dis
+        and float(forecast_prices[0]) >= expensive_thr
+        and any_need
+    ):
+        return "discharge_pcm"
+
+    # Charge if cheap now and not already full
+    if t_in_c < t_set_c and pcm.latent_soc < target_soc and float(forecast_prices[0]) <= cheap_thr:
+        return "charge_pcm"
+
+    # Otherwise fall back to house heating rule handled by caller
+    if t_in_c < t_set_c:
+        return "heat_house"
+
+    return "off"
 
 
 def load_temperature(path: str) -> pd.DataFrame:
@@ -152,6 +363,40 @@ def solve_hp_control(
     return float(pct), float(pct), 1.0, float(cop_cmd)
 
 
+def solve_hp_for_target_heat_kw(
+    *,
+    grid: CopGrid,
+    t_out_c: float,
+    target_heat_kw: float,
+    rated_motor_power_kw: float,
+    min_pct: float,
+    max_pct: float,
+    iters: int = 8,
+) -> Tuple[float, float, float, float]:
+    """
+    Solve for motor% and COP such that delivered heat (kW) ~= target_heat_kw.
+    Returns (hp_pct_effective, hp_pct_command, duty, cop_cmd).
+    """
+    q_req_w = max(0.0, float(target_heat_kw) * 1000.0)
+    if q_req_w <= 0:
+        cop_min = bilinear_cop(grid, t_ambient_c=t_out_c, motor_power_percent=min_pct)
+        return 0.0, 0.0, 0.0, float(cop_min)
+
+    pct = max(min_pct, min(max_pct, 50.0))
+    for _ in range(iters):
+        cop = bilinear_cop(grid, t_ambient_c=t_out_c, motor_power_percent=pct)
+        p_req_kw = (q_req_w / 1000.0) / max(0.1, cop)
+        pct_req = 100.0 * p_req_kw / max(0.001, rated_motor_power_kw)
+        if pct_req < min_pct:
+            duty = clamp(pct_req / min_pct, 0.0, 1.0)
+            cop_min = bilinear_cop(grid, t_ambient_c=t_out_c, motor_power_percent=min_pct)
+            return float(min_pct * duty), float(min_pct), float(duty), float(cop_min)
+        pct = clamp(pct_req, min_pct, max_pct)
+
+    cop_cmd = bilinear_cop(grid, t_ambient_c=t_out_c, motor_power_percent=pct)
+    return float(pct), float(pct), 1.0, float(cop_cmd)
+
+
 def run_simulation(
     *,
     params: Dict[str, Any],
@@ -174,6 +419,38 @@ def run_simulation(
 
     grid = load_cop_grid(params)
 
+    pcm_cfg = params.get("pcm_tank") or {}
+    pcm_enabled = bool(pcm_cfg)
+    if pcm_enabled and ZoneInfo is None:
+        raise RuntimeError("zoneinfo unavailable; use Python 3.9+ for PCM/MPC time rules")
+
+    pcm_params: Optional[PcmParams] = None
+    pcm_mpc: Dict[str, Any] = {}
+    if pcm_enabled:
+        hyd = pcm_cfg.get("hydraulics", {})
+        dm = pcm_cfg.get("discharge_map", {})
+        sh = pcm_cfg.get("superheat", {})
+        loss = pcm_cfg.get("tank_loss", {})
+        pcm_mpc = pcm_cfg.get("mpc", {}) or {}
+
+        pcm_params = PcmParams(
+            mass_kg=float(pcm_cfg["mass_kg"]),
+            melt_point_c=float(pcm_cfg["melt_point_c"]),
+            latent_j_per_kg=float(pcm_cfg["latent_kj_per_kg"]) * 1000.0,
+            cp_solid_j_per_kg_k=float(pcm_cfg["cp_solid_kj_per_kg_k"]) * 1000.0,
+            cp_liquid_j_per_kg_k=float(pcm_cfg["cp_liquid_kj_per_kg_k"]) * 1000.0,
+            ua_w_per_k=float(loss.get("ua_w_per_k", 0.05)),
+            pcm_charge_max_w=float(hyd.get("pcm_charge_max_kw_th", 8.0)) * 1000.0,
+            pcm_discharge_max_w=float(hyd.get("pcm_discharge_max_kw_th", 6.0)) * 1000.0,
+            house_delivery_max_w=float(hyd.get("house_delivery_max_kw_th", 8.0)) * 1000.0,
+            coolant_pump_w=float(hyd.get("coolant_pump_kw", 0.05)) * 1000.0,
+            discharge_soc=[float(x) for x in dm.get("latent_soc", [])],
+            discharge_scale=[float(x) for x in dm.get("delivery_scale", [])],
+            superheat_enabled=bool(sh.get("enabled", True)),
+            max_operating_temp_c=float(sh.get("max_operating_temp_c", 65.0)),
+            cop_penalty_per_k_above_melt=float(sh.get("cop_penalty_per_k_above_melt", 0.02)),
+        )
+
     df_t = load_temperature(temp_path)
     df_p = load_prices(price_path)
     df = df_t.merge(df_p, on="valid_from_utc", how="left", validate="one_to_one")
@@ -190,34 +467,146 @@ def run_simulation(
     # Initialize indoor temperature at setpoint
     t_in = t_set_c
 
+    pcm = PcmState(
+        temp_c=float(pcm_cfg.get("initial_temp_c", 35.0)) if pcm_enabled else 20.0,
+        latent_soc=float(pcm_cfg.get("initial_latent_soc", 0.5)) if pcm_enabled else 0.0,
+    )
+
+    tz_name = str(pcm_mpc.get("timezone", "Europe/London")) if pcm_enabled else "Europe/London"
+    tz = ZoneInfo(tz_name) if pcm_enabled else None
+    release_hour = int(pcm_mpc.get("next_day_release_local_hour", 16)) if pcm_enabled else 16
+
+    valid_from = df["valid_from_utc"].to_numpy(dtype="datetime64[ns]")
+    prices = df["price_p_per_kwh"].to_numpy(dtype=float)
+    t_out_arr = df["t_out_c"].to_numpy(dtype=float)
+
     rows: List[Dict[str, Any]] = []
-    for r in df.itertuples(index=False):
+    for idx, r in enumerate(df.itertuples(index=False)):
         dt_s = float(r.dt_s)
         t_out = float(r.t_out_c)
         price_p = float(r.price_p_per_kwh)
 
-        hp_pct, hp_pct_cmd, duty, cop = solve_hp_control(
-            grid=grid,
-            t_out_c=t_out,
-            t_set_c=t_set_c,
-            t_in_c=t_in,
-            hlc_w_per_k=hlc_w_per_k,
-            rated_motor_power_kw=rated_motor_power_kw,
-            min_pct=min_pct,
-            max_pct=max_pct,
-            kp_w_per_k=kp_w_per_k,
-        )
+        mode = "heat_house"
+        forecast_len = 0
+        cheap_thr = float("nan")
+        expensive_thr = float("nan")
 
-        motor_kw = rated_motor_power_kw * (hp_pct / 100.0)
-        heat_kw = motor_kw * cop
+        if pcm_enabled and pcm_params is not None and tz is not None:
+            local_ts = r.valid_from_utc.tz_convert(tz)
+            horizon_end = forecast_horizon_end_local(local_ts, release_hour=release_hour)
 
-        q_in_w = heat_kw * 1000.0
-        q_loss_w = hlc_w_per_k * (t_in - t_out)
+            # future intervals in [next_step, horizon_end)
+            start_ns = np.datetime64(r.valid_from_utc.to_datetime64()) + np.timedelta64(int(dt_s * 1e9), "ns")
+            end_ns = np.datetime64(pd.Timestamp(horizon_end).tz_convert("UTC").to_datetime64())
+            j0 = int(np.searchsorted(valid_from, start_ns, side="left"))
+            j1 = int(np.searchsorted(valid_from, end_ns, side="right"))
+            j0 = clamp(j0, 0, len(df) - 1)
+            j1 = clamp(j1, 0, len(df))
+            forecast_prices = prices[j0:j1].tolist() if j0 < j1 else []
+            forecast_t_out = t_out_arr[j0:j1].tolist() if j0 < j1 else []
+            forecast_needs_heat = [float(t) < t_set_c for t in forecast_t_out] if forecast_t_out else []
+            forecast_len = int(len(forecast_prices))
 
-        # Euler step
-        t_in_next = t_in + ((q_in_w - q_loss_w) * dt_s) / c_j_per_k
+            if forecast_prices:
+                cheap_thr = float(pd.Series(forecast_prices).quantile(float(pcm_mpc.get("pcm_charge_price_percentile", 0.25))))
+                expensive_thr = float(
+                    pd.Series(forecast_prices).quantile(float(pcm_mpc.get("pcm_discharge_price_percentile", 0.75)))
+                )
 
-        elec_kwh = motor_kw * (dt_s / 3600.0)
+            mode = choose_pcm_mode(
+                pcm=pcm,
+                ppcm=pcm_params,
+                mpc=pcm_mpc,
+                t_set_c=t_set_c,
+                t_in_c=t_in,
+                forecast_prices=forecast_prices,
+                forecast_t_out=forecast_t_out,
+                forecast_needs_heat=forecast_needs_heat,
+            )
+
+        # Tank ambient loss always applied on PCM (even if HP off)
+        q_pcm_loss_w = 0.0
+        if pcm_enabled and pcm_params is not None:
+            q_pcm_loss_w = pcm_step_ambient_loss(pcm_params, pcm, t_out, dt_s)
+
+        hp_pct = 0.0
+        hp_pct_cmd = 0.0
+        duty = 0.0
+        cop = bilinear_cop(grid, t_ambient_c=t_out, motor_power_percent=min_pct)
+        motor_kw = 0.0
+        heat_kw = 0.0
+        q_hp_to_house_w = 0.0
+        q_hp_to_pcm_w = 0.0
+        q_pcm_to_house_w = 0.0
+        pump_kw = 0.0
+
+        if pcm_enabled and pcm_params is not None:
+            pump_kw = pcm_params.coolant_pump_w / 1000.0 if mode in ("charge_pcm", "discharge_pcm") else 0.0
+
+        if mode == "heat_house":
+            hp_pct, hp_pct_cmd, duty, cop = solve_hp_control(
+                grid=grid,
+                t_out_c=t_out,
+                t_set_c=t_set_c,
+                t_in_c=t_in,
+                hlc_w_per_k=hlc_w_per_k,
+                rated_motor_power_kw=rated_motor_power_kw,
+                min_pct=min_pct,
+                max_pct=max_pct,
+                kp_w_per_k=kp_w_per_k,
+            )
+            motor_kw = rated_motor_power_kw * (hp_pct / 100.0)
+            cop0 = bilinear_cop(grid, t_ambient_c=t_out, motor_power_percent=hp_pct_cmd if hp_pct_cmd else min_pct)
+            if pcm_enabled and pcm_params is not None and pcm_params.superheat_enabled and pcm.temp_c > pcm_params.melt_point_c:
+                over = max(0.0, pcm.temp_c - pcm_params.melt_point_c)
+                cop0 = max(0.5, cop0 * (1.0 - pcm_params.cop_penalty_per_k_above_melt * over))
+            cop = float(cop0)
+            heat_kw = motor_kw * cop
+            q_hp_total_w = heat_kw * 1000.0
+            if pcm_enabled and pcm_params is not None:
+                q_hp_to_house_w = min(q_hp_total_w, pcm_params.house_delivery_max_w)
+                q_hp_to_pcm_w = max(0.0, q_hp_total_w - q_hp_to_house_w)
+            else:
+                q_hp_to_house_w = q_hp_total_w
+                q_hp_to_pcm_w = 0.0
+
+        elif mode == "charge_pcm" and pcm_enabled and pcm_params is not None:
+            target_heat_kw = pcm_params.pcm_charge_max_w / 1000.0
+            hp_pct, hp_pct_cmd, duty, cop = solve_hp_for_target_heat_kw(
+                grid=grid,
+                t_out_c=t_out,
+                target_heat_kw=target_heat_kw,
+                rated_motor_power_kw=rated_motor_power_kw,
+                min_pct=min_pct,
+                max_pct=max_pct,
+            )
+            motor_kw = rated_motor_power_kw * (hp_pct / 100.0)
+            cop0 = bilinear_cop(grid, t_ambient_c=t_out, motor_power_percent=hp_pct_cmd if hp_pct_cmd else min_pct)
+            if pcm_params.superheat_enabled and pcm.temp_c > pcm_params.melt_point_c:
+                over = max(0.0, pcm.temp_c - pcm_params.melt_point_c)
+                cop0 = max(0.5, cop0 * (1.0 - pcm_params.cop_penalty_per_k_above_melt * over))
+            cop = float(cop0)
+            heat_kw = motor_kw * cop
+            q_hp_total_w = heat_kw * 1000.0
+            q_hp_to_pcm_w = min(q_hp_total_w, pcm_params.pcm_charge_max_w)
+            q_hp_to_house_w = max(0.0, q_hp_total_w - q_hp_to_pcm_w)
+
+        elif mode == "discharge_pcm" and pcm_enabled and pcm_params is not None:
+            scale = pcm_discharge_scale(pcm_params, pcm.latent_soc)
+            q_pcm_to_house_w = min(pcm_params.pcm_discharge_max_w * scale, pcm_params.house_delivery_max_w)
+
+        q_loss_house_w = hlc_w_per_k * (t_in - t_out)
+        q_in_house_w = q_hp_to_house_w + q_pcm_to_house_w
+
+        t_in_next = t_in + ((q_in_house_w - q_loss_house_w) * dt_s) / c_j_per_k
+
+        if pcm_enabled and pcm_params is not None:
+            apply_pcm_energy(pcm_params, pcm, q_hp_to_pcm_w - q_pcm_to_house_w, dt_s)
+            if pcm_params.superheat_enabled:
+                pcm.temp_c = min(pcm.temp_c, pcm_params.max_operating_temp_c)
+
+        motor_kw_total = motor_kw + pump_kw
+        elec_kwh = motor_kw_total * (dt_s / 3600.0)
         cost_gbp = elec_kwh * (price_p / 100.0)
 
         rows.append(
@@ -227,11 +616,22 @@ def run_simulation(
                 "t_out_c": t_out,
                 "t_in_c": t_in,
                 "t_set_c": t_set_c,
+                "pcm_mode": mode if pcm_enabled else "disabled",
+                "pcm_temp_c": float(pcm.temp_c) if pcm_enabled else float("nan"),
+                "pcm_latent_soc": float(pcm.latent_soc) if pcm_enabled else float("nan"),
+                "pcm_loss_w": float(q_pcm_loss_w) if pcm_enabled else float("nan"),
+                "forecast_len": int(forecast_len) if pcm_enabled else 0,
+                "forecast_cheap_thr_p_per_kwh": cheap_thr if pcm_enabled else float("nan"),
+                "forecast_expensive_thr_p_per_kwh": expensive_thr if pcm_enabled else float("nan"),
+                "q_hp_to_house_w": float(q_hp_to_house_w),
+                "q_hp_to_pcm_w": float(q_hp_to_pcm_w),
+                "q_pcm_to_house_w": float(q_pcm_to_house_w),
                 "hp_pct": hp_pct,
                 "hp_pct_cmd": hp_pct_cmd,
                 "hp_duty": duty,
                 "cop": cop,
                 "motor_kw": motor_kw,
+                "pump_kw": pump_kw,
                 "heat_kw": heat_kw,
                 "elec_kwh": elec_kwh,
                 "price_p_per_kwh": price_p,
@@ -310,6 +710,49 @@ def save_plots(df: pd.DataFrame, out_dir: str, *, rolling_steps: int) -> None:
     fig.tight_layout()
     fig.savefig(os.path.join(out_dir, "energy_and_cost.png"), dpi=150)
     plt.close(fig)
+
+    # Cumulative cost vs sorted Agile price (curve)
+    # Interprets: "how much spend has accumulated once prices reach this level" when
+    # walking intervals from cheapest to most expensive.
+    curve = df[["price_p_per_kwh", "cost_gbp"]].copy()
+    curve = curve.sort_values("price_p_per_kwh", ascending=True, kind="mergesort")
+    curve["cost_gbp_cum_sorted"] = curve["cost_gbp"].cumsum()
+    fig, ax = plt.subplots(figsize=(8, 5))
+    ax.plot(curve["price_p_per_kwh"], curve["cost_gbp_cum_sorted"], linewidth=1.5)
+    ax.set_title("Cumulative electricity cost vs sorted Agile price")
+    ax.set_xlabel("Agile price (p/kWh, inc VAT), sorted low → high")
+    ax.set_ylabel("Cumulative cost (£)")
+    ax.grid(True, alpha=0.25)
+    fig.tight_layout()
+    fig.savefig(os.path.join(out_dir, "price_vs_energy.png"), dpi=150)
+    plt.close(fig)
+
+    # PCM diagnostics (if present)
+    if "pcm_mode" in df.columns and str(df["pcm_mode"].iloc[0]) != "disabled":
+        fig, ax1 = plt.subplots(figsize=(14, 5))
+        ax1.plot(x, df["pcm_temp_c"], label="PCM temp (°C)", linewidth=1)
+        ax1.set_ylabel("PCM °C")
+        ax2 = ax1.twinx()
+        ax2.plot(x, df["pcm_latent_soc"], label="PCM latent SOC", linewidth=1, color="tab:purple", alpha=0.8)
+        ax2.set_ylabel("Latent SOC (0..1)")
+        ax1.set_title("PCM state")
+        lines1, labels1 = ax1.get_legend_handles_labels()
+        lines2, labels2 = ax2.get_legend_handles_labels()
+        ax1.legend(lines1 + lines2, labels1 + labels2, loc="upper right")
+        fig.tight_layout()
+        fig.savefig(os.path.join(out_dir, "pcm_state.png"), dpi=150)
+        plt.close(fig)
+
+        mode_map = {"off": 0, "heat_house": 1, "charge_pcm": 2, "discharge_pcm": 3, "disabled": -1}
+        mode_y = df["pcm_mode"].map(lambda m: mode_map.get(str(m), -1)).astype(int)
+        fig, ax = plt.subplots(figsize=(14, 3))
+        ax.plot(x, mode_y, linewidth=0.8)
+        ax.set_yticks([0, 1, 2, 3])
+        ax.set_yticklabels(["off", "heat_house", "charge_pcm", "discharge_pcm"])
+        ax.set_title("PCM / HP mode (ordinal)")
+        fig.tight_layout()
+        fig.savefig(os.path.join(out_dir, "pcm_mode.png"), dpi=150)
+        plt.close(fig)
 
 
 def main(argv: Optional[List[str]] = None) -> int:

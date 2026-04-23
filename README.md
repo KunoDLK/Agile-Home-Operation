@@ -91,6 +91,9 @@ Outputs:
 - `outputs/temperature.png`
 - `outputs/hp_and_cop.png`
 - `outputs/energy_and_cost.png`
+- `outputs/price_vs_energy.png` (cumulative cost vs sorted Agile price curve)
+- `outputs/pcm_state.png` (PCM temperature + latent state)
+- `outputs/pcm_mode.png` (controller mode over time)
 
 Notes:
 
@@ -100,4 +103,22 @@ Plot interpretation:
 
 - `outputs/hp_and_cop.png` shows **raw 30-minute** `hp_pct` and `COP`, plus a **rolling mean** line (default **336 steps ≈ 7 days**).
 - `outputs/temperature.png` and `outputs/energy_and_cost.png` are **not averaged** (they plot raw series; energy/cost plot is cumulative).
+- `outputs/price_vs_energy.png` is built by **sorting all half-hour intervals by increasing Agile price**, then plotting **cumulative** `cost_gbp` vs that sorted price. It answers: “how much of the year’s electricity spend is attributable to intervals priced below X p/kWh”.
+
+## PCM tank + price-aware control (experimental)
+
+`data/simulation_params.json` includes a `pcm_tank` section (hydrated salt PCM, outside tank UA, discharge map, hydraulics limits, and `mpc` thresholds).
+
+The simulator uses a simple rolling forecast of Agile prices with this local-time rule:
+
+- **Before 16:00 Europe/London**: forecast window runs to **end of the current local day**
+- **At/after 16:00 Europe/London**: forecast window runs to **end of the next local day** (aligned with “next day prices appear at 4pm”)
+
+Controller modes (ordinal plot in `outputs/pcm_mode.png`):
+
+- `heat_house`: heat pump heats the house (same baseline thermostat logic)
+- `charge_pcm`: heat pump runs targeting PCM charge power (cheap intervals)
+- `discharge_pcm`: PCM delivers heat into the house (expensive intervals, only when the house needs heat)
+
+The per-interval CSV includes PCM columns such as `pcm_mode`, `pcm_temp_c`, `pcm_latent_soc`, heat splits (`q_hp_to_house_w`, `q_hp_to_pcm_w`, `q_pcm_to_house_w`), and forecast diagnostics (`forecast_len`, threshold prices).
 

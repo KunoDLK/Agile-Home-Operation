@@ -25,6 +25,44 @@
       "effective_heat_capacity_j_per_k": 9684000
     }
   },
+  "pcm_tank": {
+    "type": "hydrated_salt",
+    "mass_kg": 1000,
+    "melt_point_c": 40,
+    "latent_kj_per_kg": 160,
+    "cp_solid_kj_per_kg_k": 1.5,
+    "cp_liquid_kj_per_kg_k": 2.0,
+    "initial_temp_c": 35,
+    "initial_latent_soc": 0.5,
+    "superheat": {
+      "enabled": true,
+      "max_operating_temp_c": 65,
+      "cop_penalty_per_k_above_melt": 0.02
+    },
+    "tank_loss": {
+      "ua_w_per_k": 0.05,
+      "notes": "Very thick insulation: small UA to ambient (W/K) for the whole tank."
+    },
+    "hydraulics": {
+      "pcm_charge_max_kw_th": 8,
+      "pcm_discharge_max_kw_th": 6,
+      "house_delivery_max_kw_th": 8,
+      "coolant_pump_kw": 0.05
+    },
+    "discharge_map": {
+      "latent_soc": [1.0, 0.75, 0.5, 0.25, 0.0],
+      "delivery_scale": [1.0, 0.95, 0.85, 0.7, 0.55]
+    },
+    "mpc": {
+      "timezone": "Europe/London",
+      "next_day_release_local_hour": 16,
+      "pcm_charge_price_percentile": 0.25,
+      "pcm_discharge_price_percentile": 0.75,
+      "pcm_target_latent_soc": 0.85,
+      "pcm_min_latent_soc_to_discharge": 0.15,
+      "overheat_penalty_gbp_per_k_above_set": 0.05
+    }
+  },
   "heat_pump": {
     "rated_motor_power_kw": null,
     "modulation": {
