@@ -91,7 +91,7 @@ Outputs:
 - `outputs/temperature.png`
 - `outputs/hp_and_cop.png`
 - `outputs/energy_and_cost.png`
-- `outputs/price_vs_energy.png` (total kWh used at each integer Agile price + smoothed curve)
+- `outputs/price_vs_energy.png` (total £ spent at each integer Agile price + smoothed curve)
 - `outputs/pcm_state.png` (PCM temperature + latent state)
 - `outputs/pcm_mode.png` (controller mode over time)
 
@@ -103,7 +103,7 @@ Plot interpretation:
 
 - `outputs/hp_and_cop.png` shows **raw 30-minute** `hp_pct` and `COP`, plus a **rolling mean** line (default **336 steps ≈ 7 days**).
 - `outputs/temperature.png` and `outputs/energy_and_cost.png` are **not averaged** (they plot raw series; energy/cost plot is cumulative).
-- `outputs/price_vs_energy.png` bins each half-hour interval to the **nearest integer** Agile `p/kWh` (inc VAT), sums **`elec_kwh`** for that integer price, plots those totals as points, then draws a **smoothed curve** through the points.
+- `outputs/price_vs_energy.png` bins each half-hour interval to the **nearest integer** Agile `p/kWh` (inc VAT), sums **`cost_gbp`** for that integer price, plots those totals as points, then draws a **monotone smoothed curve (PCHIP)** through the points. The **sum of the discrete points** equals total annual electricity cost; the filled curve is a visual aid and should be very close to that total when integrated in £·(p/kWh) units, but the exact discrete sum remains the authoritative total.
 
 ## PCM tank + price-aware control (experimental)
 
