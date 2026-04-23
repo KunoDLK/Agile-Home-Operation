@@ -79,12 +79,25 @@ Run:
 python scripts/simulate_2025.py
 ```
 
+Price-aware setpoint (uses Europe/London time, plans within 19–21°C):
+
+```bash
+python scripts/simulate_2025.py --price-aware
+```
+
+Compare baseline vs price-aware (prints total costs and writes the price-aware run to CSV/plots):
+
+```bash
+python scripts/simulate_2025.py --compare
+```
+
 Outputs:
 
 - `data/sim_2025_30min.csv` (per-interval temperatures, HP %, COP, electricity, cost)
 - `outputs/temperature.png`
 - `outputs/hp_and_cop.png`
 - `outputs/energy_and_cost.png`
+- `outputs/setpoint_and_price.png`
 
 Notes:
 
