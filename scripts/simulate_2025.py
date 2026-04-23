@@ -1007,7 +1007,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--rated-motor-kw-default", type=float, default=3.0)
     p.add_argument("--kp-w-per-k", type=float, default=0.0)
     p.add_argument("--out-csv", default="data/sim_2025_30min.csv")
-    p.add_argument("--out-plots", default="outputs")
+    p.add_argument(
+        "--out-plots",
+        default=None,
+        metavar="DIR",
+        help="Plot output directory (defaults: outputs/pcm with PCM, outputs/regular_thermostat with --no-pcm).",
+    )
     p.add_argument(
         "--no-pcm",
         action="store_true",
@@ -1024,6 +1029,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     params = load_json(args.params)
     if args.no_pcm:
         params = {k: v for k, v in params.items() if k != "pcm_tank"}
+    out_plots = args.out_plots or ("outputs/regular_thermostat" if args.no_pcm else "outputs/pcm")
     df = run_simulation(
         params=params,
         rated_motor_power_kw_default=args.rated_motor_kw_default,
@@ -1033,10 +1039,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     ensure_dir(os.path.dirname(args.out_csv) or ".")
     df.to_csv(args.out_csv, index=False)
     rolling_steps = 0 if args.plot_rolling_steps <= 1 else int(args.plot_rolling_steps)
-    save_plots(df, args.out_plots, rolling_steps=rolling_steps)
+    save_plots(df, out_plots, rolling_steps=rolling_steps)
 
     print(f"Wrote: {args.out_csv}")
-    print(f"Wrote plots to: {args.out_plots}/")
+    print(f"Wrote plots to: {out_plots}/")
     if rolling_steps > 1:
         print(f"Plot smoothing: rolling mean window = {rolling_steps} steps (~{rolling_steps * 0.5:.1f} hours)")
     print(f"Total electricity (kWh): {df['elec_kwh'].sum():.3f}")

@@ -85,15 +85,17 @@ Optional plot smoothing (HP/COP chart only):
 python scripts/simulate_2025.py --plot-rolling-steps 336
 ```
 
+Baseline thermostat only (no PCM), for comparison with the same price/cost plots:
+
+```bash
+python scripts/simulate_2025.py --no-pcm
+```
+
 Outputs:
 
 - `data/sim_2025_30min.csv` (per-interval temperatures, HP %, COP, electricity, cost)
-- `outputs/temperature.png`
-- `outputs/hp_and_cop.png`
-- `outputs/energy_and_cost.png`
-- `outputs/price_vs_energy.png` (total £ spent at each integer Agile price + smoothed curve)
-- `outputs/pcm_state.png` (PCM temperature + latent state)
-- `outputs/pcm_mode.png` (controller mode over time)
+- **With PCM (default):** plots under `outputs/pcm/` (`temperature.png`, `hp_and_cop.png`, `energy_and_cost.png`, `price_vs_energy.png`, plus `pcm_state.png` and `pcm_mode.png`).
+- **Baseline (`--no-pcm`):** default plot directory is `outputs/regular_thermostat/` (same non-PCM figures; no PCM plots). Override with `--out-plots DIR` for either mode.
 
 Notes:
 
@@ -101,9 +103,9 @@ Notes:
 
 Plot interpretation:
 
-- `outputs/hp_and_cop.png` shows **raw 30-minute** `hp_pct` and `COP`, plus a **rolling mean** line (default **336 steps ≈ 7 days**).
-- `outputs/temperature.png` and `outputs/energy_and_cost.png` are **not averaged** (they plot raw series; energy/cost plot is cumulative).
-- `outputs/price_vs_energy.png` bins each half-hour interval to the **nearest integer** Agile `p/kWh` (inc VAT), sums **`cost_gbp`** for that integer price, plots those totals as points, then draws a **monotone smoothed curve (PCHIP)** through the points. The **sum of the discrete points** equals total annual electricity cost; the filled curve is a visual aid and should be very close to that total when integrated in £·(p/kWh) units, but the exact discrete sum remains the authoritative total.
+- `outputs/pcm/hp_and_cop.png` shows **raw 30-minute** `hp_pct` and `COP`, plus a **rolling mean** line (default **336 steps ≈ 7 days**).
+- `outputs/pcm/temperature.png` and `outputs/pcm/energy_and_cost.png` are **not averaged** (they plot raw series; energy/cost plot is cumulative).
+- `outputs/pcm/price_vs_energy.png` bins each half-hour interval to the **nearest integer** Agile `p/kWh` (inc VAT), sums **`cost_gbp`** for that integer price, plots those totals as points, then draws a **monotone smoothed curve (PCHIP)** through the points. The **sum of the discrete points** equals total annual electricity cost; the filled curve is a visual aid and should be very close to that total when integrated in £·(p/kWh) units, but the exact discrete sum remains the authoritative total.
 
 ## PCM tank + forecast-window charging planner (experimental)
 
@@ -125,7 +127,7 @@ Within the forecast window each step:
 - Maps **relative cheapness** within `{current price} ∪ forecast` into a **charge aggressiveness** curve (`charge_rank_gamma`, default **2**): cheaper prices push harder toward `pcm_charge_max_kw_th`, without shrinking below the planner’s allocated energy for that step.
 - If the **current** Agile price is **negative**, the planner adds an extra energy allocation controlled by `negative_price_superheat_boost` (default **1.35**) to encourage **superheat charging** toward `pcm_tank.superheat.max_operating_temp_c` (now **80°C** in the bundled params), subject to the HP modulation model.
 
-Controller modes (ordinal plot in `outputs/pcm_mode.png`):
+Controller modes (ordinal plot in `outputs/pcm/pcm_mode.png`):
 
 - `heat_house`: heat pump heats the house (same baseline thermostat logic)
 - `charge_pcm`: heat pump runs targeting PCM charge power on **planner-selected** charge slots (this is the only mode that may charge PCM even if `t_in_c >= t_set_c`)
