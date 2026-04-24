@@ -142,8 +142,8 @@ Same weather (`data/temperature_2025_30min.csv`) and Agile prices (`data/agile_2
 | Run | Site electricity (kWh) | Net grid cost (£) | Effective price (p/kWh) |
 |-----|------------------------:|------------------:|--------------------------:|
 | Baseline thermostat only (`data/sim_2025_regular_thermostat_30min.csv`, HP only) | 2198.0 | 443.29 | 20.17 |
-| Bundled params: HP + household + synthetic PV + battery + DHW, **no PCM** (`data/sim_2025_30min.csv` after `python scripts/simulate_2025.py`) | 4748.5 | −436.35 | −9.19 |
-| **Difference (site − baseline)** | **+2550.5** | **−879.64** | **−29.36** |
+| Bundled params: HP + household + synthetic PV + battery + DHW, **no PCM** (`data/sim_2025_30min.csv` after `python scripts/simulate_2025.py`) | 4748.5 | −430.33 | −9.06 |
+| **Difference (site − baseline)** | **+2550.5** | **−873.62** | **−29.23** |
 
 The site row mixes **higher import** from extra plug loads with **PV/battery/export** behaviour; net cost is still illustrative — tune `pv`, `battery`, `household_electricity`, and `grid.export_tariff_p_per_kwh` to match your installation.
 

@@ -41,7 +41,7 @@
     "max_charge_kw": 4,
     "max_discharge_kw": 4,
     "round_trip_efficiency": 0.88,
-    "export_min_import_price_p": 35,
+    "export_min_import_price_p": 30,
     "high_price_export_discharge_frac": 0.4,
     "neg_price_grid_charge_frac": 0.75
   },
