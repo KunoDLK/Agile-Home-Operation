@@ -615,13 +615,14 @@ def site_pv_battery_grid(
     import_price_p_per_kwh: float,
     export_tariff_p_per_kwh: float,
     cfg: Dict[str, Any],
+    preexport_kwh: float = 0.0,
 ) -> Tuple[float, float, float, float, float, float, float, float, float]:
     """
     Returns:
       grid_import_kwh, grid_export_kwh, batt_charge_kwh, batt_discharge_kwh,
       soc_next_kwh, import_cost_gbp, export_credit_gbp (positive £ credited against bill),
       grid_export_pv_direct_kwh (surplus PV not stored, sent to grid),
-      grid_export_battery_cmd_kwh (battery discharge to grid on high import price).
+      grid_export_battery_cmd_kwh (battery discharge to grid on high import price or pre-export).
     """
     if not cfg or not cfg.get("enabled", False):
         net = load_kwh - pv_kwh
@@ -670,6 +671,14 @@ def site_pv_battery_grid(
         sur -= c1
         exp_kwh += sur
         exp_pv_kwh += sur
+
+    if preexport_kwh > 0 and import_price_p_per_kwh >= 0 and soc > smin + 1e-6:
+        head = min(p_dis * dt_h, max(0.0, (soc - smin) * eta))
+        d0 = min(float(preexport_kwh), head)
+        bdis += d0
+        soc -= d0 / eta if eta > 0 else 0.0
+        exp_kwh += d0
+        exp_batt_kwh += d0
 
     if import_price_p_per_kwh >= exp_min_p and soc > smin + 1e-6:
         head = min(p_dis * dt_h, max(0.0, (soc - smin) * eta))
@@ -853,6 +862,14 @@ def run_simulation(
         battery_cfg.setdefault("export_min_import_price_p", 40.0)
         battery_cfg.setdefault("high_price_export_discharge_frac", 0.35)
         battery_cfg.setdefault("neg_price_grid_charge_frac", 0.65)
+        pre = battery_cfg.setdefault("preexport_before_negative", {}) or {}
+        if isinstance(pre, dict):
+            pre.setdefault("enabled", False)
+            pre.setdefault("min_price_p_per_kwh", 0.0)
+            pre.setdefault("timezone", "Europe/London")
+            pre.setdefault("next_day_release_local_hour", 16)
+            pre.setdefault("dynamic_horizon", True)
+            pre.setdefault("lookahead_steps", 16)  # fallback if dynamic horizon disabled
 
     dhw_cfg = params.get("dhw_cylinder") or {}
     dhw_enabled = bool(dhw_cfg.get("enabled", False))
@@ -1076,6 +1093,50 @@ def run_simulation(
         elec_kwh_other = float(hh_total[idx])
         elec_kwh_site_load = elec_kwh_hp + elec_kwh_other
         pv_this = float(pv_kwh_arr[idx])
+        preexport_kwh = 0.0
+        if battery_cfg.get("enabled") and isinstance(battery_cfg.get("preexport_before_negative"), dict):
+            pre = battery_cfg["preexport_before_negative"]
+            if bool(pre.get("enabled", False)) and price_p >= float(pre.get("min_price_p_per_kwh", 0.0)):
+                # Determine lookahead horizon: by default, run to end-of-day or end-of-next-day after 16:00 local.
+                j1 = None
+                if bool(pre.get("dynamic_horizon", True)) and ZoneInfo is not None:
+                    tz_pre = ZoneInfo(str(pre.get("timezone", "Europe/London")))
+                    rel = int(pre.get("next_day_release_local_hour", 16))
+                    local_ts = r.valid_from_utc.tz_convert(tz_pre)
+                    horizon_end = forecast_horizon_end_local(local_ts, release_hour=rel)
+                    _j0, _j1 = forecast_slice_indices(
+                        valid_from=valid_from,
+                        cur_ts=r.valid_from_utc,
+                        dt_s=dt_s,
+                        horizon_end_local=horizon_end,
+                        tz=tz_pre,
+                        n=len(df),
+                    )
+                    j1 = int(_j1)
+                if j1 is None:
+                    la = int(pre.get("lookahead_steps", 16))
+                    j1 = min(len(prices), idx + 1 + max(0, la))
+                j1 = max(idx + 1, min(len(prices), int(j1)))
+                neg_mask = prices[idx + 1 : j1] < 0.0
+                if bool(np.any(neg_mask)):
+                    # Approximate future PV surplus using current site load as a proxy.
+                    pv_f = pv_kwh_arr[idx + 1 : j1]
+                    surplus = np.clip(pv_f - float(elec_kwh_site_load), 0.0, None)
+                    exp_surplus_kwh = float(np.sum(surplus[neg_mask]))
+                    if exp_surplus_kwh > 1e-9:
+                        eta_rt = float(battery_cfg.get("round_trip_efficiency", 0.88))
+                        eta = max(0.5, min(0.999, math.sqrt(eta_rt)))
+                        smin = float(battery_cfg.get("soc_min_kwh", 0.0))
+                        smax = float(battery_cfg.get("soc_max_kwh", 0.0))
+                        soc = float(batt_soc_kwh)
+                        headroom_soc = max(0.0, smax - soc)
+                        need_headroom_soc = exp_surplus_kwh * eta
+                        extra_soc = max(0.0, need_headroom_soc - headroom_soc)
+                        if extra_soc > 1e-9:
+                            dt_h = dt_s / 3600.0
+                            p_dis = float(battery_cfg.get("max_discharge_kw", 0.0))
+                            max_dis_kwh = min(p_dis * dt_h, max(0.0, (soc - smin) * eta))
+                            preexport_kwh = min(max_dis_kwh, extra_soc * eta)
         (
             gimp,
             gexp,
@@ -1094,6 +1155,7 @@ def run_simulation(
             import_price_p_per_kwh=price_p,
             export_tariff_p_per_kwh=export_tariff_p_per_kwh,
             cfg=battery_cfg,
+            preexport_kwh=float(preexport_kwh),
         )
         net_grid_cost_gbp = float(ic_gbp - ec_gbp)
         ec_pv_gbp = float(gexp_pv * export_tariff_p_per_kwh / 100.0)

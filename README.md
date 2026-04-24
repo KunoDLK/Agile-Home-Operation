@@ -72,6 +72,43 @@ Costs:
 
 All images below are written under `outputs/full_energy/` when you run with `--out-plots outputs/full_energy`.
 
+## Battery vs no-battery comparison (same PV)
+
+To compare behaviour with the same PV but **without** the battery, run:
+
+```bash
+# With battery (writes outputs/full_energy/*)
+python scripts/simulate_2025.py --out-plots outputs/full_energy --out-csv data/sim_2025_with_battery_30min.csv
+
+# No battery (set battery.enabled=false in data/simulation_params.json first)
+python scripts/simulate_2025.py --out-plots outputs/no_battery --out-csv data/sim_2025_no_battery_30min.csv
+```
+
+From the latest runs in this repo:
+
+- **With battery**: net grid cash ≈ **−£430.33**
+- **No battery**: net grid cash ≈ **−£402.60**
+- **Difference (with − no)**: **−£27.73** (battery improves net by ~£27.73 in this toy export-credit accounting)
+
+Key differences you should expect:
+
+- **With battery**: lower **grid import**, and some export is shifted into high-price windows via **commanded battery export** (`price_vs_battery_export.png`).
+- **No battery**: higher **grid import**, and all export is **PV-direct** (so there is no battery-export plot).
+
+### No-battery plots (`outputs/no_battery/`)
+
+![No battery: solar, grid and battery](outputs/no_battery/solar_battery_grid.png)
+
+Without the battery, you’ll see larger **grid import** and larger **PV-direct export** spikes (no SOC panel behaviour beyond a flat/nonexistent battery).
+
+![No battery: net grid cash vs integer Agile import price](outputs/no_battery/price_vs_energy.png)
+
+This is the same “net £ vs binned Agile import price” chart, but with the battery removed.
+
+![No battery: PV-direct export vs integer Agile import price](outputs/no_battery/price_vs_pv_direct_export.png)
+
+PV-direct export still exists, but **battery-commanded export disappears** when the battery is disabled.
+
 ### `outputs/full_energy/temperature.png`
 
 ![Temperatures](outputs/full_energy/temperature.png)

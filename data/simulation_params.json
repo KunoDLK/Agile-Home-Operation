@@ -36,14 +36,22 @@
   },
   "battery": {
     "enabled": true,
-    "capacity_kwh": 10,
-    "initial_soc_kwh": 5,
-    "max_charge_kw": 4,
-    "max_discharge_kw": 4,
+    "capacity_kwh": 20,
+    "initial_soc_kwh": 10,
+    "max_charge_kw": 20,
+    "max_discharge_kw": 80,
     "round_trip_efficiency": 0.88,
-    "export_min_import_price_p": 30,
+    "export_min_import_price_p": 35,
     "high_price_export_discharge_frac": 0.4,
-    "neg_price_grid_charge_frac": 0.75
+    "neg_price_grid_charge_frac": 0.75,
+    "preexport_before_negative": {
+      "enabled": true,
+      "timezone": "Europe/London",
+      "next_day_release_local_hour": 16,
+      "dynamic_horizon": true,
+      "lookahead_steps": 16,
+      "min_price_p_per_kwh": 0
+    }
   },
   "household_electricity": {
     "enabled": true,
