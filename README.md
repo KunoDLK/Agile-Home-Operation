@@ -110,7 +110,45 @@ Same weather (`data/temperature_2025_30min.csv`), same Agile prices (`data/agile
 
 In this model, PCM cuts the annual bill by about **£48** (~**10.8%**) by shifting consumption to cheaper half-hours; metered electricity is about **+2.8%** higher than the baseline. Treat these as illustrative: they depend on the COP map, PCM parameters, hydraulics limits, and the default **3.0 kW** rated motor power when `heat_pump.rated_motor_power_kw` is still `null` in `simulation_params.json`.
 
-Pre-built comparison plots for the runs that produced the table above are committed under `outputs/pcm/` and `outputs/regular_thermostat/`.
+#### Figures (same runs as the table)
+
+**Total electricity cost vs integer Agile price** (each half-hour is rounded to the nearest p/kWh; points sum to annual cost; curve is a PCHIP smooth through those points).
+
+Baseline (no PCM):
+
+![Baseline: total £ by rounded Agile price](outputs/regular_thermostat/price_vs_energy.png)
+
+With PCM:
+
+![PCM: total £ by rounded Agile price](outputs/pcm/price_vs_energy.png)
+
+**Cumulative electricity use and cost**
+
+Baseline:
+
+![Baseline: cumulative kWh and £](outputs/regular_thermostat/energy_and_cost.png)
+
+With PCM:
+
+![PCM: cumulative kWh and £](outputs/pcm/energy_and_cost.png)
+
+**Indoor vs outdoor temperature**
+
+Baseline:
+
+![Baseline: temperatures](outputs/regular_thermostat/temperature.png)
+
+With PCM:
+
+![PCM: temperatures](outputs/pcm/temperature.png)
+
+**PCM state and controller mode** (PCM run only)
+
+![PCM tank temperature and latent SOC](outputs/pcm/pcm_state.png)
+
+![PCM / HP mode over the year](outputs/pcm/pcm_mode.png)
+
+Other committed plots: `outputs/regular_thermostat/hp_and_cop.png`, `outputs/pcm/hp_and_cop.png`.
 
 Notes:
 
