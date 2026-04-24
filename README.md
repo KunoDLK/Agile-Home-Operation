@@ -58,6 +58,43 @@ Output:
 
 - `data/temperature_2025_30min.csv` with `valid_from_utc`, `valid_to_utc`, `temp_c`
 
+## Calibrating building heat loss (house model)
+
+The simulator’s house side uses a **steady-state heat-loss proxy** each half-hour:
+
+\[
+Q_{\mathrm{need}}(t) \approx \mathrm{HLC}\cdot \max(0,\; T_{\mathrm{in}} - T_{\mathrm{out}}(t))
+\]
+
+where **HLC** is the whole-dwelling heat loss coefficient (**W/K**). To align the model with a known annual heat demand, `scripts/calibrate_heatloss.py` solves for HLC so that, if the house were held at a constant indoor temperature \(T_{\mathrm{in}}\) against your downloaded outdoor series, the **sum of half-hourly heat** over the year matches your **target delivered space heat** (kWh).
+
+**What the script does**
+
+1. Loads `data/temperature_2025_30min.csv` (or `--temp-csv`).
+2. Computes **degree-seconds** over the year: \(\sum \max(0, T_{\mathrm{in}} - T_{\mathrm{out}})\,\Delta t\) (units K·s).
+3. Sets \(\mathrm{HLC} = (\text{annual heat [kWh]} \times 3.6\times 10^{6}\ \mathrm{J/kWh}) / (\text{degree-seconds})\) so integrated heat equals the target (see `compute_degree_seconds` / `calibrate_hlc` in `scripts/calibrate_heatloss.py`).
+4. Writes a check file `data/heat_demand_2025_30min.csv` with per-interval `heat_kwh` (sum should match the target).
+
+**Run (defaults match this repo’s targets)**
+
+```bash
+python scripts/calibrate_heatloss.py \
+  --temp-csv data/temperature_2025_30min.csv \
+  --tin 20 \
+  --annual-heat-kwh 7889 \
+  --out-dir data \
+  --out-file heat_demand_2025_30min.csv
+```
+
+**Wire results into the simulator**
+
+Copy the printed **HLC (W/K)** into `data/simulation_params.json`:
+
+- `building_model.heat_loss_coefficient_w_per_k`
+- Keep `calibration_targets.space_heat_delivered_kwh` and `calibration_targets.tin_c_constant` consistent with the `--annual-heat-kwh` and `--tin` you used.
+
+Indoor **thermal mass** (`building_model.thermal_storage.effective_heat_capacity_j_per_k`, etc.) is **not** produced by this script; it is set separately (e.g. from EPC-style assumptions) and only affects how fast \(T_{\mathrm{in}}\) moves in `simulate_2025.py`, not the steady-state HLC calibration above.
+
 ## Notes for simulation
 
 For a yearly home-energy simulation, you typically:
