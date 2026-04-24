@@ -96,6 +96,21 @@ Outputs:
 - `data/sim_2025_30min.csv` (per-interval temperatures, HP %, COP, electricity, cost)
 - **With PCM (default):** plots under `outputs/pcm/` (`temperature.png`, `hp_and_cop.png`, `energy_and_cost.png`, `price_vs_energy.png`, plus `pcm_state.png` and `pcm_mode.png`).
 - **Baseline (`--no-pcm`):** default plot directory is `outputs/regular_thermostat/` (same non-PCM figures; no PCM plots). Override with `--out-plots DIR` for either mode.
+- **Baseline CSV (optional):** `python scripts/simulate_2025.py --no-pcm --out-csv data/sim_2025_regular_thermostat_30min.csv` writes the comparison time series next to the main `data/sim_2025_30min.csv`.
+
+### Modelled annual totals (2025)
+
+Same weather (`data/temperature_2025_30min.csv`), same Agile prices (`data/agile_2025.csv`), and `data/simulation_params.json` (PCM enabled vs stripped by `--no-pcm`). Totals are sums over the simulated year in each CSV.
+
+| Run | Electricity (kWh) | Cost (£) |
+|-----|--------------------:|----------:|
+| Baseline (no PCM) | 2198.0 | 443.29 |
+| With PCM + forecast planner | 2259.7 | 395.44 |
+| **Difference (PCM − baseline)** | **+61.7** | **−47.85** |
+
+In this model, PCM cuts the annual bill by about **£48** (~**10.8%**) by shifting consumption to cheaper half-hours; metered electricity is about **+2.8%** higher than the baseline. Treat these as illustrative: they depend on the COP map, PCM parameters, hydraulics limits, and the default **3.0 kW** rated motor power when `heat_pump.rated_motor_power_kw` is still `null` in `simulation_params.json`.
+
+Pre-built comparison plots for the runs that produced the table above are committed under `outputs/pcm/` and `outputs/regular_thermostat/`.
 
 Notes:
 
