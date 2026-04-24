@@ -18,6 +18,8 @@ try:
 except Exception:  # pragma: no cover
     ZoneInfo = None  # type: ignore
 
+from household_loads import build_household_load_kwh_series
+
 
 @dataclass(frozen=True)
 class CopGrid:
@@ -867,6 +869,8 @@ def run_simulation(
 
     dt_arr = df["dt_s"].to_numpy(dtype=float)
     pv_kwh_arr = load_pv_kwh_series(df, pv_cfg if isinstance(pv_cfg, dict) else {})
+    hh_cfg = params.get("household_electricity") or {}
+    hh_total, hh_breakdown = build_household_load_kwh_series(df, hh_cfg if isinstance(hh_cfg, dict) else {})
 
     if using_default_motor_power:
         print(
@@ -1062,7 +1066,9 @@ def run_simulation(
 
         imm_kw = p_imm_w / 1000.0
         motor_kw_total = motor_kw + pump_kw + imm_kw
-        elec_kwh_site_load = motor_kw_total * (dt_s / 3600.0)
+        elec_kwh_hp = motor_kw_total * (dt_s / 3600.0)
+        elec_kwh_other = float(hh_total[idx])
+        elec_kwh_site_load = elec_kwh_hp + elec_kwh_other
         pv_this = float(pv_kwh_arr[idx])
         gimp, gexp, bch, bdis, batt_soc_kwh, ic_gbp, ec_gbp = site_pv_battery_grid(
             load_kwh=float(elec_kwh_site_load),
@@ -1074,7 +1080,8 @@ def run_simulation(
             cfg=battery_cfg,
         )
         net_grid_cost_gbp = float(ic_gbp - ec_gbp)
-        hp_import_cash_gbp = float(elec_kwh_site_load * (price_p / 100.0))
+        import_cash_if_all_grid_gbp = float(elec_kwh_site_load * (price_p / 100.0))
+        hp_import_cash_gbp = import_cash_if_all_grid_gbp
 
         rows.append(
             {
@@ -1105,6 +1112,13 @@ def run_simulation(
                 "pump_kw": pump_kw,
                 "immersion_kw": float(imm_kw),
                 "heat_kw": heat_kw,
+                "elec_hp_kwh": float(elec_kwh_hp),
+                "elec_household_kwh": float(elec_kwh_other),
+                "elec_hh_always_on_kwh": float(hh_breakdown["always_on"][idx]),
+                "elec_hh_lights_kwh": float(hh_breakdown["lights"][idx]),
+                "elec_hh_cooking_kwh": float(hh_breakdown["cooking"][idx]),
+                "elec_hh_washing_machine_kwh": float(hh_breakdown["washing_machine"][idx]),
+                "elec_hh_dishwasher_kwh": float(hh_breakdown["dishwasher"][idx]),
                 "elec_kwh": float(elec_kwh_site_load),
                 "pv_kwh": float(pv_this),
                 "grid_import_kwh": float(gimp),
@@ -1115,6 +1129,7 @@ def run_simulation(
                 "dhw_t_c": float(dhw_t_c) if dhw_enabled else float("nan"),
                 "price_p_per_kwh": price_p,
                 "cost_gbp": float(net_grid_cost_gbp),
+                "import_cash_if_all_grid_gbp": float(import_cash_if_all_grid_gbp),
                 "hp_import_cash_gbp": float(hp_import_cash_gbp),
                 "net_grid_cost_gbp": float(net_grid_cost_gbp),
                 "hlc_w_per_k": hlc_w_per_k,
@@ -1129,6 +1144,10 @@ def run_simulation(
     out = pd.DataFrame(rows)
     out["cost_gbp_cum"] = out["cost_gbp"].cumsum()
     out["elec_kwh_cum"] = out["elec_kwh"].cumsum()
+    if "elec_hp_kwh" in out.columns:
+        out["elec_hp_kwh_cum"] = out["elec_hp_kwh"].cumsum()
+    if "elec_household_kwh" in out.columns:
+        out["elec_household_kwh_cum"] = out["elec_household_kwh"].cumsum()
     if "net_grid_cost_gbp" in out.columns:
         out["net_grid_cost_gbp_cum"] = out["net_grid_cost_gbp"].cumsum()
     return out
@@ -1181,7 +1200,24 @@ def save_plots(df: pd.DataFrame, out_dir: str, *, rolling_steps: int) -> None:
 
     # Energy and cost
     fig, ax1 = plt.subplots(figsize=(14, 5))
-    ax1.plot(x, df["elec_kwh_cum"], label="Cumulative electricity (kWh)", linewidth=1)
+    ax1.plot(x, df["elec_kwh_cum"], label="Cumulative site electricity (kWh)", linewidth=1)
+    if "elec_hp_kwh_cum" in df.columns and float(df["elec_household_kwh"].sum()) > 1e-9:
+        ax1.plot(
+            x,
+            df["elec_hp_kwh_cum"],
+            label="Cumulative HP + pump + immersion (kWh)",
+            linewidth=0.9,
+            linestyle="--",
+            alpha=0.75,
+        )
+        ax1.plot(
+            x,
+            df["elec_household_kwh_cum"],
+            label="Cumulative household loads (kWh)",
+            linewidth=0.9,
+            linestyle=":",
+            alpha=0.75,
+        )
     ax1.set_ylabel("kWh")
     ax2 = ax1.twinx()
     cost_cum_col = "net_grid_cost_gbp_cum" if "net_grid_cost_gbp_cum" in df.columns else "cost_gbp_cum"
@@ -1279,6 +1315,15 @@ def save_plots(df: pd.DataFrame, out_dir: str, *, rolling_steps: int) -> None:
     if "pv_kwh" in df.columns and "batt_soc_kwh" in df.columns:
         fig, (axp, axb) = plt.subplots(2, 1, figsize=(14, 6), sharex=True)
         axp.plot(x, df["pv_kwh"], label="PV generation (kWh/step)", color="goldenrod", linewidth=0.5, alpha=0.9)
+        if "elec_household_kwh" in df.columns and float(df["elec_household_kwh"].sum()) > 1e-9:
+            axp.plot(
+                x,
+                df["elec_household_kwh"],
+                label="Household electricity (kWh/step)",
+                color="tab:brown",
+                linewidth=0.35,
+                alpha=0.65,
+            )
         if "grid_import_kwh" in df.columns:
             axp.plot(x, df["grid_import_kwh"], label="Grid import (kWh/step)", color="tab:blue", linewidth=0.35, alpha=0.5)
         if "grid_export_kwh" in df.columns:

@@ -25,46 +25,73 @@
       "effective_heat_capacity_j_per_k": 9684000
     }
   },
-  "pcm_tank": {
-    "type": "hydrated_salt",
-    "mass_kg": 1000,
-    "melt_point_c": 40,
-    "latent_kj_per_kg": 160,
-    "cp_solid_kj_per_kg_k": 1.5,
-    "cp_liquid_kj_per_kg_k": 2.0,
-    "initial_temp_c": 35,
-    "initial_latent_soc": 0.5,
-    "superheat": {
+  "grid": {
+    "export_tariff_p_per_kwh": 15
+  },
+  "pv": {
+    "enabled": true,
+    "mode": "synthetic",
+    "kwp_dc": 5.0,
+    "performance_ratio": 0.78
+  },
+  "battery": {
+    "enabled": true,
+    "capacity_kwh": 10,
+    "initial_soc_kwh": 5,
+    "max_charge_kw": 4,
+    "max_discharge_kw": 4,
+    "round_trip_efficiency": 0.88,
+    "export_min_import_price_p": 35,
+    "high_price_export_discharge_frac": 0.4,
+    "neg_price_grid_charge_frac": 0.75
+  },
+  "household_electricity": {
+    "enabled": true,
+    "mode": "synthetic",
+    "timezone": "Europe/London",
+    "random_seed": 42,
+    "always_on_kw": 0.12,
+    "lights": {
       "enabled": true,
-      "max_operating_temp_c": 80,
-      "cop_penalty_per_k_above_melt": 0.02
+      "annual_kwh": 420
     },
-    "tank_loss": {
-      "ua_w_per_k": 0.05,
-      "notes": "Very thick insulation: small UA to ambient (W/K) for the whole tank."
+    "cooking": {
+      "enabled": true,
+      "annual_kwh": 280
     },
-    "hydraulics": {
-      "pcm_charge_max_kw_th": 8,
-      "pcm_discharge_max_kw_th": 6,
-      "house_delivery_max_kw_th": 8,
-      "coolant_pump_kw": 0.05
+    "washing_machine": {
+      "enabled": true,
+      "cycles_per_week": 4,
+      "energy_kwh_per_cycle": 0.95,
+      "duration_half_hours": 4,
+      "weekdays": [0, 1, 2, 3, 4, 5, 6],
+      "window_start_hour_local": 7,
+      "window_end_hour_local": 22
     },
-    "discharge_map": {
-      "latent_soc": [1.0, 0.75, 0.5, 0.25, 0.0],
-      "delivery_scale": [1.0, 0.95, 0.85, 0.7, 0.55]
-    },
-    "mpc": {
-      "timezone": "Europe/London",
-      "next_day_release_local_hour": 16,
-      "charge_policy": {
-        "high_price_quantile": 0.9,
-        "min_soc_after_high": 0.1,
-        "negative_price_superheat_boost": 1.35,
-        "charge_rank_gamma": 2.0,
-        "alloc_eps_j": 5000.0
-      },
-      "overheat_penalty_gbp_per_k_above_set": 0.05
+    "dishwasher": {
+      "enabled": true,
+      "cycles_per_week": 5,
+      "energy_kwh_per_cycle": 1.15,
+      "duration_half_hours": 5,
+      "weekdays": [0, 1, 2, 3, 4, 5, 6],
+      "window_start_hour_local": 18,
+      "window_end_hour_local": 23
     }
+  },
+  "dhw_cylinder": {
+    "enabled": true,
+    "timezone": "Europe/London",
+    "mass_kg": 150,
+    "water_cp_j_per_kg_k": 4180,
+    "ua_w_per_k": 2.0,
+    "setpoint_c": 55,
+    "initial_temp_c": 50,
+    "immersion_max_kw": 3,
+    "hp_dhw_max_kw_th": 3,
+    "cheap_import_price_p_per_kwh": 15,
+    "neg_price_immersion_boost": 1.6,
+    "hp_dhw_heat_fraction_of_house_delivery": 0.1,
+    "draw_power_w_default": 0
   },
   "heat_pump": {
     "rated_motor_power_kw": null,
