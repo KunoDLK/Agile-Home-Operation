@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 from bisect import bisect_right
 from dataclasses import dataclass
@@ -315,6 +316,7 @@ def simulate_pcm_high_segment_energy(
     t_in_c: float,
     t_outs: List[float],
     dts: List[float],
+    conservative_discharge: bool = False,
 ) -> Tuple[float, float]:
     """
     Returns (pcm_energy_removed_j, min_latent_soc) when discharging PCM to cover house
@@ -338,7 +340,10 @@ def simulate_pcm_high_segment_energy(
                 hlc_w_per_k * max(0.0, t_set_c - t_out_f),
                 max(0.0, q_loss_house_w),
             )
-            scale = pcm_discharge_scale(ppcm, pcm.latent_soc)
+            if conservative_discharge and ppcm.discharge_scale:
+                scale = min(float(x) for x in ppcm.discharge_scale)
+            else:
+                scale = pcm_discharge_scale(ppcm, pcm.latent_soc)
             q_cap = min(ppcm.pcm_discharge_max_w * scale, ppcm.house_delivery_max_w)
             q_pcm = min(q_cap, q_need)
 
@@ -360,12 +365,37 @@ def pcm_latent_energy_to_soc_j(ppcm: PcmParams, soc: float) -> float:
     return float(soc) * pcm_latent_capacity_j(ppcm)
 
 
+def roll_tin_for_planner(
+    *,
+    t_in_c: float,
+    roll_n: int,
+    t_outs: List[float],
+    dts: List[float],
+    hlc_w_per_k: float,
+    c_j_per_k: float,
+) -> float:
+    """Drift Tin forward with no heating (conservative pre-high segment stress)."""
+    t_in = float(t_in_c)
+    c = max(1.0, float(c_j_per_k))
+    n = min(int(roll_n), len(t_outs), len(dts))
+    for i in range(max(0, n)):
+        tout = float(t_outs[i])
+        dt = float(dts[i])
+        q_loss_house_w = hlc_w_per_k * (t_in - tout)
+        t_in = t_in + ((-q_loss_house_w) * dt) / c
+    return float(t_in)
+
+
 def plan_pcm_action(
     *,
     pcm: PcmState,
     ppcm: PcmParams,
     mpc: Dict[str, Any],
     policy: Dict[str, Any],
+    grid: CopGrid,
+    rated_motor_power_kw: float,
+    min_pct: float,
+    max_pct: float,
     t_set_c: float,
     t_in_c: float,
     c_j_per_k: float,
@@ -385,6 +415,23 @@ def plan_pcm_action(
     neg_boost = float(policy.get("negative_price_superheat_boost", 1.35))
     rank_gamma = float(policy.get("charge_rank_gamma", 2.0))
     alloc_eps = float(policy.get("alloc_eps_j", 5000.0))
+    conservative_seg = bool(policy.get("conservative_segment_discharge", False))
+    roll_n = int(policy.get("horizon_roll_tin_steps", 0))
+    cop_rank = bool(policy.get("cop_weight_slot_ranking", False))
+    mid_pct = (float(min_pct) + float(max_pct)) / 2.0
+
+    t_in_plan = (
+        roll_tin_for_planner(
+            t_in_c=t_in_c,
+            roll_n=roll_n,
+            t_outs=forecast_t_out,
+            dts=forecast_dt_s,
+            hlc_w_per_k=hlc_w_per_k,
+            c_j_per_k=c_j_per_k,
+        )
+        if roll_n > 0 and forecast_t_out and forecast_dt_s
+        else float(t_in_c)
+    )
 
     thr = high_price_threshold_p_per_kwh(forecast_prices, high_q)
     is_high = [float(p) >= thr for p in forecast_prices]
@@ -405,9 +452,10 @@ def plan_pcm_action(
             hlc_w_per_k=hlc_w_per_k,
             c_j_per_k=c_j_per_k,
             t_set_c=t_set_c,
-            t_in_c=t_in_c,
+            t_in_c=t_in_plan,
             t_outs=t_out_seg,
             dts=dt_seg,
+            conservative_discharge=conservative_seg,
         )
 
         e_end = pcm_latent_energy_to_soc_j(ppcm, min_lat)
@@ -418,7 +466,15 @@ def plan_pcm_action(
         if not cand:
             cand = [k for k in range(0, n) if not is_high[k]]
 
-        cand.sort(key=lambda k: float(forecast_prices[k]))
+        if cop_rank:
+            def slot_score(k: int) -> float:
+                p = float(forecast_prices[k])
+                cop = bilinear_cop(grid, t_ambient_c=float(forecast_t_out[k]), motor_power_percent=mid_pct)
+                return p / max(0.25, cop)
+
+            cand.sort(key=slot_score)
+        else:
+            cand.sort(key=lambda k: float(forecast_prices[k]))
         ci = 0
         while need_j > alloc_eps and ci < len(cand):
             k = cand[ci]
@@ -476,6 +532,10 @@ def plan_pcm_action(
     planned_j = float(alloc[0]) if alloc else 0.0
     max_step_j = float(ppcm.pcm_charge_max_w) * float(cur_dt_s)
 
+    mxp = policy.get("max_charge_import_price_p_per_kwh")
+    if mxp is not None and planned_j > alloc_eps and float(cur_price) > float(mxp):
+        planned_j = 0.0
+
     if planned_j > alloc_eps:
         # Planner allocates latent energy requirements in Joules; honor that delivery first.
         # `charge_rank` biases upward on cheap intervals (without shrinking below the planned energy).
@@ -512,6 +572,116 @@ def load_prices(path: str) -> pd.DataFrame:
     df["valid_from_utc"] = pd.to_datetime(df["valid_from_utc"], utc=True)
     df["price_p_per_kwh"] = pd.to_numeric(df["value_inc_vat"], errors="coerce")
     return df[["valid_from_utc", "price_p_per_kwh"]].sort_values("valid_from_utc").reset_index(drop=True)
+
+
+def load_pv_kwh_series(df: pd.DataFrame, pv_cfg: Dict[str, Any]) -> np.ndarray:
+    """Return pv_kwh per row of df (same length), aligned on valid_from_utc."""
+    n = len(df)
+    if not pv_cfg or not pv_cfg.get("enabled", False):
+        return np.zeros(n, dtype=float)
+    mode = str(pv_cfg.get("mode", "synthetic")).lower()
+    if mode == "csv":
+        path = str(pv_cfg.get("csv_path", "data/solar_2025_30min.csv"))
+        if not os.path.isfile(path):
+            raise FileNotFoundError(f"PV mode csv but missing file: {path}")
+        sp = pd.read_csv(path)
+        sp["valid_from_utc"] = pd.to_datetime(sp["valid_from_utc"], utc=True)
+        if "pv_kwh" not in sp.columns:
+            raise ValueError(f"PV CSV {path} must contain column pv_kwh")
+        sp["pv_kwh"] = pd.to_numeric(sp["pv_kwh"], errors="coerce").fillna(0.0)
+        m = df[["valid_from_utc"]].merge(sp[["valid_from_utc", "pv_kwh"]], on="valid_from_utc", how="left")
+        return m["pv_kwh"].fillna(0.0).to_numpy(dtype=float)
+    # synthetic: diurnal shape scaled by kwp_dc * performance_ratio * sqrt(max(0, sin solar elevation proxy))
+    kwp = float(pv_cfg.get("kwp_dc", 4.0))
+    pr = float(pv_cfg.get("performance_ratio", 0.75))
+    dt_h = df["dt_s"].to_numpy(dtype=float) / 3600.0
+    ts = pd.to_datetime(df["valid_from_utc"], utc=True)
+    hours = (ts.dt.hour + ts.dt.minute / 60.0).to_numpy(dtype=float)
+    day_angle = (hours - 6.0) / 12.0 * math.pi
+    clear = np.clip(np.sin(day_angle), 0.0, 1.0)
+    season = 0.75 + 0.25 * np.sin(2 * math.pi * (ts.dt.dayofyear.to_numpy(dtype=float) - 80.0) / 365.25)
+    peak_kw = kwp * pr * season
+    return (peak_kw * clear * dt_h).astype(float)
+
+
+def site_pv_battery_grid(
+    *,
+    load_kwh: float,
+    pv_kwh: float,
+    soc_kwh: float,
+    dt_s: float,
+    import_price_p_per_kwh: float,
+    export_tariff_p_per_kwh: float,
+    cfg: Dict[str, Any],
+) -> Tuple[float, float, float, float, float, float, float]:
+    """
+    Returns:
+      grid_import_kwh, grid_export_kwh, batt_charge_kwh, batt_discharge_kwh,
+      soc_next_kwh, import_cost_gbp, export_credit_gbp (positive £ credited against bill).
+    """
+    if not cfg or not cfg.get("enabled", False):
+        net = load_kwh - pv_kwh
+        imp = max(0.0, net)
+        exp = max(0.0, -net)
+        ic = imp * import_price_p_per_kwh / 100.0
+        ec = exp * export_tariff_p_per_kwh / 100.0
+        return imp, exp, 0.0, 0.0, soc_kwh, ic, ec
+
+    dt_h = dt_s / 3600.0
+    eta_rt = float(cfg.get("round_trip_efficiency", 0.88))
+    eta = max(0.5, min(0.999, math.sqrt(eta_rt)))
+    smin = float(cfg["soc_min_kwh"])
+    smax = float(cfg["soc_max_kwh"])
+    p_chg = float(cfg["max_charge_kw"])
+    p_dis = float(cfg["max_discharge_kw"])
+    exp_min_p = float(cfg.get("export_min_import_price_p", 40.0))
+    high_exp_frac = float(cfg.get("high_price_export_discharge_frac", 0.35))
+    neg_charge_frac = float(cfg.get("neg_price_grid_charge_frac", 0.65))
+
+    soc = float(soc_kwh)
+    imp_kwh = 0.0
+    exp_kwh = 0.0
+    bch = 0.0
+    bdis = 0.0
+
+    net = load_kwh - pv_kwh
+    need = max(0.0, net)
+    sur = max(0.0, -net)
+
+    max_dis_kwh = min(p_dis * dt_h, max(0.0, (soc - smin) * eta))
+    d1 = min(need, max_dis_kwh)
+    bdis += d1
+    soc -= d1 / eta if eta > 0 else 0.0
+    need -= d1
+
+    imp_kwh += need
+
+    if sur > 0:
+        max_chg_kwh = min(p_chg * dt_h, max(0.0, (smax - soc) / eta) if eta > 0 else 0.0)
+        c1 = min(sur, max_chg_kwh)
+        bch += c1
+        soc += c1 * eta
+        sur -= c1
+        exp_kwh += sur
+
+    if import_price_p_per_kwh >= exp_min_p and soc > smin + 1e-6:
+        head = min(p_dis * dt_h, max(0.0, (soc - smin) * eta))
+        d2 = head * clamp(high_exp_frac, 0.0, 1.0)
+        bdis += d2
+        soc -= d2 / eta if eta > 0 else 0.0
+        exp_kwh += d2
+
+    if import_price_p_per_kwh < 0 and soc < smax - 1e-6 and p_chg > 0:
+        room = min(p_chg * dt_h, max(0.0, (smax - soc) / eta) if eta > 0 else 0.0)
+        extra = room * clamp(neg_charge_frac, 0.0, 1.0)
+        bch += extra
+        soc += extra * eta
+        imp_kwh += extra
+
+    soc = clamp(soc, smin, smax)
+    ic = imp_kwh * import_price_p_per_kwh / 100.0
+    ec = exp_kwh * export_tariff_p_per_kwh / 100.0
+    return imp_kwh, exp_kwh, bch, bdis, soc, ic, ec
 
 
 def solve_hp_control(
@@ -660,6 +830,34 @@ def run_simulation(
             cop_penalty_per_k_above_melt=float(sh.get("cop_penalty_per_k_above_melt", 0.02)),
         )
 
+    grid_cfg = params.get("grid") or {}
+    export_tariff_p_per_kwh = float(grid_cfg.get("export_tariff_p_per_kwh", 15.0))
+
+    pv_cfg = params.get("pv") or {}
+    battery_cfg: Dict[str, Any] = dict(params.get("battery") or {})
+    if battery_cfg.get("enabled"):
+        cap_kwh = float(battery_cfg["capacity_kwh"])
+        battery_cfg.setdefault("soc_min_kwh", float(battery_cfg.get("soc_min_frac", 0.05)) * cap_kwh)
+        battery_cfg.setdefault("soc_max_kwh", float(battery_cfg.get("soc_max_frac", 0.95)) * cap_kwh)
+        battery_cfg.setdefault("max_charge_kw", 5.0)
+        battery_cfg.setdefault("max_discharge_kw", 5.0)
+        battery_cfg.setdefault("round_trip_efficiency", 0.88)
+        battery_cfg.setdefault("export_min_import_price_p", 40.0)
+        battery_cfg.setdefault("high_price_export_discharge_frac", 0.35)
+        battery_cfg.setdefault("neg_price_grid_charge_frac", 0.65)
+
+    dhw_cfg = params.get("dhw_cylinder") or {}
+    dhw_enabled = bool(dhw_cfg.get("enabled", False))
+    tz_dhw = ZoneInfo(str(dhw_cfg.get("timezone", "Europe/London"))) if dhw_enabled else None
+    draw_prof_raw = dhw_cfg.get("draw_power_w_by_half_hour") if dhw_enabled else None
+    if dhw_enabled:
+        if isinstance(draw_prof_raw, list) and len(draw_prof_raw) >= 48:
+            draw_prof = [float(x) for x in draw_prof_raw[:48]]
+        else:
+            draw_prof = [float(dhw_cfg.get("draw_power_w_default", 0.0))] * 48
+    else:
+        draw_prof = [0.0] * 48
+
     df_t = load_temperature(temp_path)
     df_p = load_prices(price_path)
     df = df_t.merge(df_p, on="valid_from_utc", how="left", validate="one_to_one")
@@ -668,6 +866,7 @@ def run_simulation(
         raise ValueError(f"Missing price for {missing} temperature intervals (timestamp join mismatch)")
 
     dt_arr = df["dt_s"].to_numpy(dtype=float)
+    pv_kwh_arr = load_pv_kwh_series(df, pv_cfg if isinstance(pv_cfg, dict) else {})
 
     if using_default_motor_power:
         print(
@@ -686,6 +885,9 @@ def run_simulation(
     tz_name = str(pcm_mpc.get("timezone", "Europe/London")) if pcm_enabled else "Europe/London"
     tz = ZoneInfo(tz_name) if pcm_enabled else None
     release_hour = int(pcm_mpc.get("next_day_release_local_hour", 16)) if pcm_enabled else 16
+
+    batt_soc_kwh = float(battery_cfg.get("initial_soc_kwh", 0.0)) if battery_cfg.get("enabled") else 0.0
+    dhw_t_c = float(dhw_cfg.get("initial_temp_c", 52.0)) if dhw_enabled else float("nan")
 
     valid_from = df["valid_from_utc"].to_numpy(dtype="datetime64[ns]")
     prices = df["price_p_per_kwh"].to_numpy(dtype=float)
@@ -726,6 +928,10 @@ def run_simulation(
                 ppcm=pcm_params,
                 mpc=pcm_mpc,
                 policy=policy if isinstance(policy, dict) else {},
+                grid=grid,
+                rated_motor_power_kw=rated_motor_power_kw,
+                min_pct=min_pct,
+                max_pct=max_pct,
                 t_set_c=t_set_c,
                 t_in_c=t_in,
                 c_j_per_k=c_j_per_k,
@@ -816,6 +1022,34 @@ def run_simulation(
             scale = pcm_discharge_scale(pcm_params, pcm.latent_soc)
             q_pcm_to_house_w = min(pcm_params.pcm_discharge_max_w * scale, pcm_params.house_delivery_max_w)
 
+        q_hp_dhw_w = 0.0
+        p_imm_w = 0.0
+        if dhw_enabled and tz_dhw is not None:
+            lt = r.valid_from_utc.tz_convert(tz_dhw)
+            slot = (int(lt.hour) * 2 + int(lt.minute) // 30) % 48
+            p_draw = float(draw_prof[slot])
+            dhw_set = float(dhw_cfg["setpoint_c"])
+            dhw_m = float(dhw_cfg.get("mass_kg", 150.0))
+            cp_w = float(dhw_cfg.get("water_cp_j_per_kg_k", 4180.0))
+            mc = max(1.0, dhw_m * cp_w)
+            ua_d = float(dhw_cfg.get("ua_w_per_k", 1.0))
+            dhw_hp_max_w = float(dhw_cfg.get("hp_dhw_max_kw_th", 3.0)) * 1000.0
+            imm_max_w = float(dhw_cfg.get("immersion_max_kw", 3.0)) * 1000.0
+            cheap_p_dhw = float(dhw_cfg.get("cheap_import_price_p_per_kwh", 15.0))
+            nb_imm = float(dhw_cfg.get("neg_price_immersion_boost", 1.5))
+            frac_hp = float(dhw_cfg.get("hp_dhw_heat_fraction_of_house_delivery", 0.12))
+            if dhw_t_c < dhw_set - 0.3:
+                q_hp_dhw_w = min(dhw_hp_max_w, frac_hp * max(0.0, q_hp_to_house_w))
+            q_hp_to_house_w = max(0.0, q_hp_to_house_w - q_hp_dhw_w)
+            if dhw_t_c < dhw_set:
+                if price_p < 0:
+                    p_imm_w = min(imm_max_w, imm_max_w * min(1.0, nb_imm * (1.0 + (-price_p) / 15.0)))
+                elif price_p < cheap_p_dhw and dhw_t_c < dhw_set - 3.0:
+                    p_imm_w = min(imm_max_w * 0.35, imm_max_w)
+            q_net_w = q_hp_dhw_w + p_imm_w - ua_d * (dhw_t_c - t_out) - p_draw
+            dhw_t_c = dhw_t_c + (q_net_w * dt_s) / mc
+            dhw_t_c = clamp(dhw_t_c, 5.0, 98.0)
+
         q_loss_house_w = hlc_w_per_k * (t_in - t_out)
         q_in_house_w = q_hp_to_house_w + q_pcm_to_house_w
 
@@ -826,9 +1060,21 @@ def run_simulation(
             if pcm_params.superheat_enabled:
                 pcm.temp_c = min(pcm.temp_c, pcm_params.max_operating_temp_c)
 
-        motor_kw_total = motor_kw + pump_kw
-        elec_kwh = motor_kw_total * (dt_s / 3600.0)
-        cost_gbp = elec_kwh * (price_p / 100.0)
+        imm_kw = p_imm_w / 1000.0
+        motor_kw_total = motor_kw + pump_kw + imm_kw
+        elec_kwh_site_load = motor_kw_total * (dt_s / 3600.0)
+        pv_this = float(pv_kwh_arr[idx])
+        gimp, gexp, bch, bdis, batt_soc_kwh, ic_gbp, ec_gbp = site_pv_battery_grid(
+            load_kwh=float(elec_kwh_site_load),
+            pv_kwh=pv_this,
+            soc_kwh=batt_soc_kwh,
+            dt_s=dt_s,
+            import_price_p_per_kwh=price_p,
+            export_tariff_p_per_kwh=export_tariff_p_per_kwh,
+            cfg=battery_cfg,
+        )
+        net_grid_cost_gbp = float(ic_gbp - ec_gbp)
+        hp_import_cash_gbp = float(elec_kwh_site_load * (price_p / 100.0))
 
         rows.append(
             {
@@ -849,6 +1095,7 @@ def run_simulation(
                 "forecast_expensive_thr_p_per_kwh": float("nan"),
                 "q_hp_to_house_w": float(q_hp_to_house_w),
                 "q_hp_to_pcm_w": float(q_hp_to_pcm_w),
+                "q_hp_to_dhw_w": float(q_hp_dhw_w),
                 "q_pcm_to_house_w": float(q_pcm_to_house_w),
                 "hp_pct": hp_pct,
                 "hp_pct_cmd": hp_pct_cmd,
@@ -856,10 +1103,20 @@ def run_simulation(
                 "cop": cop,
                 "motor_kw": motor_kw,
                 "pump_kw": pump_kw,
+                "immersion_kw": float(imm_kw),
                 "heat_kw": heat_kw,
-                "elec_kwh": elec_kwh,
+                "elec_kwh": float(elec_kwh_site_load),
+                "pv_kwh": float(pv_this),
+                "grid_import_kwh": float(gimp),
+                "grid_export_kwh": float(gexp),
+                "batt_charge_kwh": float(bch),
+                "batt_discharge_kwh": float(bdis),
+                "batt_soc_kwh": float(batt_soc_kwh),
+                "dhw_t_c": float(dhw_t_c) if dhw_enabled else float("nan"),
                 "price_p_per_kwh": price_p,
-                "cost_gbp": cost_gbp,
+                "cost_gbp": float(net_grid_cost_gbp),
+                "hp_import_cash_gbp": float(hp_import_cash_gbp),
+                "net_grid_cost_gbp": float(net_grid_cost_gbp),
                 "hlc_w_per_k": hlc_w_per_k,
                 "c_j_per_k": c_j_per_k,
                 "rated_motor_power_kw": rated_motor_power_kw,
@@ -872,6 +1129,8 @@ def run_simulation(
     out = pd.DataFrame(rows)
     out["cost_gbp_cum"] = out["cost_gbp"].cumsum()
     out["elec_kwh_cum"] = out["elec_kwh"].cumsum()
+    if "net_grid_cost_gbp" in out.columns:
+        out["net_grid_cost_gbp_cum"] = out["net_grid_cost_gbp"].cumsum()
     return out
 
 
@@ -925,7 +1184,8 @@ def save_plots(df: pd.DataFrame, out_dir: str, *, rolling_steps: int) -> None:
     ax1.plot(x, df["elec_kwh_cum"], label="Cumulative electricity (kWh)", linewidth=1)
     ax1.set_ylabel("kWh")
     ax2 = ax1.twinx()
-    ax2.plot(x, df["cost_gbp_cum"], label="Cumulative cost (£)", linewidth=1, color="tab:green", alpha=0.8)
+    cost_cum_col = "net_grid_cost_gbp_cum" if "net_grid_cost_gbp_cum" in df.columns else "cost_gbp_cum"
+    ax2.plot(x, df[cost_cum_col], label="Cumulative net grid cost (£)", linewidth=1, color="tab:green", alpha=0.8)
     ax2.set_ylabel("£")
     ax1.set_title("Cumulative electricity use and cost")
     lines1, labels1 = ax1.get_legend_handles_labels()
@@ -935,38 +1195,44 @@ def save_plots(df: pd.DataFrame, out_dir: str, *, rolling_steps: int) -> None:
     fig.savefig(os.path.join(out_dir, "energy_and_cost.png"), dpi=150)
     plt.close(fig)
 
-    # Total spend at each integer Agile price (p/kWh inc VAT), with a smooth curve.
-    # We bin each 30-min interval to the nearest integer p/kWh and sum `cost_gbp`.
+    # Net grid cash at each integer Agile import price (signed; export credits can make bins negative).
     from scipy.interpolate import PchipInterpolator
 
-    tmp = df[["price_p_per_kwh", "cost_gbp"]].copy()
+    cash_col = "net_grid_cost_gbp" if "net_grid_cost_gbp" in df.columns else "cost_gbp"
+    tmp = df[["price_p_per_kwh", cash_col]].copy()
     tmp["price_p_int"] = np.rint(tmp["price_p_per_kwh"]).astype(int)
-    agg = tmp.groupby("price_p_int", as_index=False)["cost_gbp"].sum().sort_values("price_p_int")
+    agg = tmp.groupby("price_p_int", as_index=False)[cash_col].sum().sort_values("price_p_int")
 
     p_min = int(agg["price_p_int"].min())
     p_max = int(agg["price_p_int"].max())
     full_index = pd.DataFrame({"price_p_int": np.arange(p_min, p_max + 1, dtype=int)})
-    curve = full_index.merge(agg, on="price_p_int", how="left").fillna({"cost_gbp": 0.0})
+    curve = full_index.merge(agg, on="price_p_int", how="left").fillna({cash_col: 0.0})
 
     xs = curve["price_p_int"].to_numpy(dtype=float)
-    ys = curve["cost_gbp"].to_numpy(dtype=float)
+    ys = curve[cash_col].to_numpy(dtype=float)
 
-    # Smooth monotone curve through integer points (PCHIP avoids overshoot vs cubic splines)
     xs_fine = np.linspace(xs.min(), xs.max(), max(200, len(xs) * 8))
-    if len(xs) >= 2:
-        pchip = PchipInterpolator(xs, ys, extrapolate=True)
-        ys_fine = pchip(xs_fine)
+    if len(xs) >= 2 and bool(np.all(np.diff(xs) > 0)):
+        if float(np.min(ys)) < 0.0:
+            ys_fine = np.interp(xs_fine, xs, ys)
+        else:
+            ys_fine = PchipInterpolator(xs, ys, extrapolate=True)(xs_fine)
+    elif len(xs) >= 2:
+        ys_fine = np.interp(xs_fine, xs, ys)
     else:
         ys_fine = np.full_like(xs_fine, ys[0] if len(ys) else 0.0)
-    ys_fine = np.maximum(ys_fine, 0.0)
 
     fig, ax = plt.subplots(figsize=(9, 5))
-    ax.scatter(xs, ys, s=18, color="tab:blue", label="Total £ at integer price", zorder=3)
+    ax.axhline(0.0, color="0.4", linewidth=0.8, linestyle="--", zorder=1)
+    ax.scatter(xs, ys, s=18, color="tab:blue", label="Net £ at integer price", zorder=3)
     ax.plot(xs_fine, ys_fine, color="tab:orange", linewidth=2.0, label="Smoothed curve", zorder=2)
-    ax.fill_between(xs_fine, ys_fine, 0.0, color="tab:orange", alpha=0.10)
-    ax.set_title("Total electricity cost vs integer Agile price")
-    ax.set_xlabel("Agile price (p/kWh, inc VAT), rounded to nearest integer")
-    ax.set_ylabel("Total electricity cost (£)")
+    pos = np.clip(ys_fine, 0.0, None)
+    neg = np.clip(ys_fine, None, 0.0)
+    ax.fill_between(xs_fine, pos, 0.0, where=pos > 0, color="tab:orange", alpha=0.12, interpolate=True)
+    ax.fill_between(xs_fine, neg, 0.0, where=neg < 0, color="tab:green", alpha=0.15, interpolate=True)
+    ax.set_title("Net grid cash vs integer Agile import price")
+    ax.set_xlabel("Agile import price (p/kWh, inc VAT), rounded to nearest integer")
+    ax.set_ylabel("Net grid cash (£) — import cost minus export credit")
     ax.grid(True, alpha=0.25)
     ax.legend()
     fig.tight_layout()
@@ -1000,6 +1266,34 @@ def save_plots(df: pd.DataFrame, out_dir: str, *, rolling_steps: int) -> None:
         fig.savefig(os.path.join(out_dir, "pcm_mode.png"), dpi=150)
         plt.close(fig)
 
+    if "dhw_t_c" in df.columns and bool(df["dhw_t_c"].notna().any()):
+        fig, ax = plt.subplots(figsize=(14, 4))
+        ax.plot(x, df["dhw_t_c"], label="DHW cylinder (°C)", color="tab:red", linewidth=0.9)
+        ax.set_ylabel("°C")
+        ax.set_title("Hot water cylinder temperature")
+        ax.legend(loc="upper right")
+        fig.tight_layout()
+        fig.savefig(os.path.join(out_dir, "dhw_cylinder.png"), dpi=150)
+        plt.close(fig)
+
+    if "pv_kwh" in df.columns and "batt_soc_kwh" in df.columns:
+        fig, (axp, axb) = plt.subplots(2, 1, figsize=(14, 6), sharex=True)
+        axp.plot(x, df["pv_kwh"], label="PV generation (kWh/step)", color="goldenrod", linewidth=0.5, alpha=0.9)
+        if "grid_import_kwh" in df.columns:
+            axp.plot(x, df["grid_import_kwh"], label="Grid import (kWh/step)", color="tab:blue", linewidth=0.35, alpha=0.5)
+        if "grid_export_kwh" in df.columns:
+            axp.plot(x, -df["grid_export_kwh"], label="Grid export (negated kWh/step)", color="tab:cyan", linewidth=0.35, alpha=0.5)
+        axp.set_ylabel("kWh")
+        axp.set_title("Solar and grid exchange (per half-hour)")
+        axp.legend(loc="upper right", fontsize=8)
+        axb.plot(x, df["batt_soc_kwh"], label="Battery SOC (kWh)", color="tab:purple", linewidth=0.9)
+        axb.set_ylabel("kWh")
+        axb.set_title("Battery state of charge")
+        axb.legend(loc="upper right", fontsize=8)
+        fig.tight_layout()
+        fig.savefig(os.path.join(out_dir, "solar_battery_grid.png"), dpi=150)
+        plt.close(fig)
+
 
 def main(argv: Optional[List[str]] = None) -> int:
     p = argparse.ArgumentParser()
@@ -1011,7 +1305,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "--out-plots",
         default=None,
         metavar="DIR",
-        help="Plot output directory (defaults: outputs/pcm with PCM, outputs/regular_thermostat with --no-pcm).",
+        help="Plot output directory (defaults: outputs/full_energy with PCM, outputs/regular_thermostat with --no-pcm).",
     )
     p.add_argument(
         "--no-pcm",
@@ -1029,7 +1323,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     params = load_json(args.params)
     if args.no_pcm:
         params = {k: v for k, v in params.items() if k != "pcm_tank"}
-    out_plots = args.out_plots or ("outputs/regular_thermostat" if args.no_pcm else "outputs/pcm")
+    out_plots = args.out_plots or ("outputs/regular_thermostat" if args.no_pcm else "outputs/full_energy")
     df = run_simulation(
         params=params,
         rated_motor_power_kw_default=args.rated_motor_kw_default,
