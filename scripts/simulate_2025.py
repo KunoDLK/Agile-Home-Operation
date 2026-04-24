@@ -615,11 +615,13 @@ def site_pv_battery_grid(
     import_price_p_per_kwh: float,
     export_tariff_p_per_kwh: float,
     cfg: Dict[str, Any],
-) -> Tuple[float, float, float, float, float, float, float]:
+) -> Tuple[float, float, float, float, float, float, float, float, float]:
     """
     Returns:
       grid_import_kwh, grid_export_kwh, batt_charge_kwh, batt_discharge_kwh,
-      soc_next_kwh, import_cost_gbp, export_credit_gbp (positive £ credited against bill).
+      soc_next_kwh, import_cost_gbp, export_credit_gbp (positive £ credited against bill),
+      grid_export_pv_direct_kwh (surplus PV not stored, sent to grid),
+      grid_export_battery_cmd_kwh (battery discharge to grid on high import price).
     """
     if not cfg or not cfg.get("enabled", False):
         net = load_kwh - pv_kwh
@@ -627,7 +629,7 @@ def site_pv_battery_grid(
         exp = max(0.0, -net)
         ic = imp * import_price_p_per_kwh / 100.0
         ec = exp * export_tariff_p_per_kwh / 100.0
-        return imp, exp, 0.0, 0.0, soc_kwh, ic, ec
+        return imp, exp, 0.0, 0.0, soc_kwh, ic, ec, exp, 0.0
 
     dt_h = dt_s / 3600.0
     eta_rt = float(cfg.get("round_trip_efficiency", 0.88))
@@ -643,6 +645,8 @@ def site_pv_battery_grid(
     soc = float(soc_kwh)
     imp_kwh = 0.0
     exp_kwh = 0.0
+    exp_pv_kwh = 0.0
+    exp_batt_kwh = 0.0
     bch = 0.0
     bdis = 0.0
 
@@ -665,6 +669,7 @@ def site_pv_battery_grid(
         soc += c1 * eta
         sur -= c1
         exp_kwh += sur
+        exp_pv_kwh += sur
 
     if import_price_p_per_kwh >= exp_min_p and soc > smin + 1e-6:
         head = min(p_dis * dt_h, max(0.0, (soc - smin) * eta))
@@ -672,6 +677,7 @@ def site_pv_battery_grid(
         bdis += d2
         soc -= d2 / eta if eta > 0 else 0.0
         exp_kwh += d2
+        exp_batt_kwh += d2
 
     if import_price_p_per_kwh < 0 and soc < smax - 1e-6 and p_chg > 0:
         room = min(p_chg * dt_h, max(0.0, (smax - soc) / eta) if eta > 0 else 0.0)
@@ -683,7 +689,7 @@ def site_pv_battery_grid(
     soc = clamp(soc, smin, smax)
     ic = imp_kwh * import_price_p_per_kwh / 100.0
     ec = exp_kwh * export_tariff_p_per_kwh / 100.0
-    return imp_kwh, exp_kwh, bch, bdis, soc, ic, ec
+    return imp_kwh, exp_kwh, bch, bdis, soc, ic, ec, exp_pv_kwh, exp_batt_kwh
 
 
 def solve_hp_control(
@@ -1070,7 +1076,17 @@ def run_simulation(
         elec_kwh_other = float(hh_total[idx])
         elec_kwh_site_load = elec_kwh_hp + elec_kwh_other
         pv_this = float(pv_kwh_arr[idx])
-        gimp, gexp, bch, bdis, batt_soc_kwh, ic_gbp, ec_gbp = site_pv_battery_grid(
+        (
+            gimp,
+            gexp,
+            bch,
+            bdis,
+            batt_soc_kwh,
+            ic_gbp,
+            ec_gbp,
+            gexp_pv,
+            gexp_batt_cmd,
+        ) = site_pv_battery_grid(
             load_kwh=float(elec_kwh_site_load),
             pv_kwh=pv_this,
             soc_kwh=batt_soc_kwh,
@@ -1080,6 +1096,8 @@ def run_simulation(
             cfg=battery_cfg,
         )
         net_grid_cost_gbp = float(ic_gbp - ec_gbp)
+        ec_pv_gbp = float(gexp_pv * export_tariff_p_per_kwh / 100.0)
+        ec_batt_gbp = float(gexp_batt_cmd * export_tariff_p_per_kwh / 100.0)
         import_cash_if_all_grid_gbp = float(elec_kwh_site_load * (price_p / 100.0))
         hp_import_cash_gbp = import_cash_if_all_grid_gbp
 
@@ -1123,11 +1141,17 @@ def run_simulation(
                 "pv_kwh": float(pv_this),
                 "grid_import_kwh": float(gimp),
                 "grid_export_kwh": float(gexp),
+                "grid_export_pv_direct_kwh": float(gexp_pv),
+                "grid_export_battery_cmd_kwh": float(gexp_batt_cmd),
                 "batt_charge_kwh": float(bch),
                 "batt_discharge_kwh": float(bdis),
                 "batt_soc_kwh": float(batt_soc_kwh),
                 "dhw_t_c": float(dhw_t_c) if dhw_enabled else float("nan"),
                 "price_p_per_kwh": price_p,
+                "grid_import_cost_gbp": float(ic_gbp),
+                "export_credit_gbp": float(ec_gbp),
+                "export_credit_pv_direct_gbp": float(ec_pv_gbp),
+                "export_credit_battery_cmd_gbp": float(ec_batt_gbp),
                 "cost_gbp": float(net_grid_cost_gbp),
                 "import_cash_if_all_grid_gbp": float(import_cash_if_all_grid_gbp),
                 "hp_import_cash_gbp": float(hp_import_cash_gbp),
@@ -1151,6 +1175,73 @@ def run_simulation(
     if "net_grid_cost_gbp" in out.columns:
         out["net_grid_cost_gbp_cum"] = out["net_grid_cost_gbp"].cumsum()
     return out
+
+
+def _save_price_binned_export_split(
+    df: pd.DataFrame,
+    out_dir: str,
+    *,
+    kwh_col: str,
+    cred_col: str,
+    title: str,
+    ylabel_cred: str,
+    ylabel_kwh: str,
+    fname: str,
+) -> None:
+    """Integer Agile import price on x; summed export kWh and flat-rate £ credit per bin."""
+    if kwh_col not in df.columns or cred_col not in df.columns:
+        return
+    if float(df[kwh_col].sum()) <= 1e-12:
+        return
+    from scipy.interpolate import PchipInterpolator
+
+    tmp_ex = df[["price_p_per_kwh", kwh_col, cred_col]].copy()
+    tmp_ex["price_p_int"] = np.rint(tmp_ex["price_p_per_kwh"]).astype(int)
+    agg_ex = tmp_ex.groupby("price_p_int", as_index=False)[[kwh_col, cred_col]].sum().sort_values("price_p_int")
+    p_min_e = int(agg_ex["price_p_int"].min())
+    p_max_e = int(agg_ex["price_p_int"].max())
+    full_e = pd.DataFrame({"price_p_int": np.arange(p_min_e, p_max_e + 1, dtype=int)})
+    curve_e = full_e.merge(agg_ex, on="price_p_int", how="left").fillna({kwh_col: 0.0, cred_col: 0.0})
+    xs_e = curve_e["price_p_int"].to_numpy(dtype=float)
+    ys_kwh_e = curve_e[kwh_col].to_numpy(dtype=float)
+    ys_cred_e = curve_e[cred_col].to_numpy(dtype=float)
+
+    xs_fine_e = np.linspace(xs_e.min(), xs_e.max(), max(200, len(xs_e) * 8))
+    if len(xs_e) >= 2 and bool(np.all(np.diff(xs_e) > 0)):
+        if float(np.min(ys_cred_e)) < 0.0:
+            cred_fine = np.interp(xs_fine_e, xs_e, ys_cred_e)
+        else:
+            cred_fine = PchipInterpolator(xs_e, ys_cred_e, extrapolate=True)(xs_fine_e)
+        kwh_fine = np.interp(xs_fine_e, xs_e, ys_kwh_e)
+    elif len(xs_e) >= 2:
+        cred_fine = np.interp(xs_fine_e, xs_e, ys_cred_e)
+        kwh_fine = np.interp(xs_fine_e, xs_e, ys_kwh_e)
+    else:
+        cred_fine = np.full_like(xs_fine_e, ys_cred_e[0] if len(ys_cred_e) else 0.0)
+        kwh_fine = np.full_like(xs_fine_e, ys_kwh_e[0] if len(ys_kwh_e) else 0.0)
+
+    fig, ax_l = plt.subplots(figsize=(9, 5))
+    ax_l.axhline(0.0, color="0.4", linewidth=0.8, linestyle="--", zorder=1)
+    ax_l.scatter(xs_e, ys_cred_e, s=18, color="tab:green", label="Export credit (£) at integer price", zorder=3)
+    ax_l.plot(xs_fine_e, cred_fine, color="tab:orange", linewidth=2.0, label="Smoothed export credit (£)", zorder=2)
+    pos_c = np.clip(cred_fine, 0.0, None)
+    ax_l.fill_between(xs_fine_e, pos_c, 0.0, where=pos_c > 0, color="tab:green", alpha=0.15, interpolate=True)
+    ax_l.set_xlabel("Agile import price (p/kWh, inc VAT), rounded to nearest integer")
+    ax_l.set_ylabel(ylabel_cred)
+    ax_l.set_title(title)
+    ax_l.grid(True, alpha=0.25)
+
+    ax_r = ax_l.twinx()
+    ax_r.scatter(xs_e, ys_kwh_e, s=14, color="tab:cyan", alpha=0.65, label="Export (kWh) at integer price", zorder=3)
+    ax_r.plot(xs_fine_e, kwh_fine, color="tab:blue", linewidth=1.2, alpha=0.85, label="Smoothed export (kWh)", zorder=2)
+    ax_r.set_ylabel(ylabel_kwh)
+
+    lines_l, lab_l = ax_l.get_legend_handles_labels()
+    lines_r, lab_r = ax_r.get_legend_handles_labels()
+    ax_l.legend(lines_l + lines_r, lab_l + lab_r, loc="upper left", fontsize=8)
+    fig.tight_layout()
+    fig.savefig(os.path.join(out_dir, fname), dpi=150)
+    plt.close(fig)
 
 
 def save_plots(df: pd.DataFrame, out_dir: str, *, rolling_steps: int) -> None:
@@ -1231,6 +1322,62 @@ def save_plots(df: pd.DataFrame, out_dir: str, *, rolling_steps: int) -> None:
     fig.savefig(os.path.join(out_dir, "energy_and_cost.png"), dpi=150)
     plt.close(fig)
 
+    # Household electricity (non-heating) — per step and cumulative breakdown by category
+    if "elec_household_kwh" in df.columns and float(df["elec_household_kwh"].sum()) > 1e-9:
+        hh_cols = [
+            ("elec_hh_always_on_kwh", "Always-on"),
+            ("elec_hh_lights_kwh", "Lights"),
+            ("elec_hh_cooking_kwh", "Cooking"),
+            ("elec_hh_washing_machine_kwh", "Washing machine"),
+            ("elec_hh_dishwasher_kwh", "Dishwasher"),
+        ]
+        fig, (ax_top, ax_bot) = plt.subplots(2, 1, figsize=(14, 6.5), sharex=True)
+        ax_top.plot(
+            x,
+            df["elec_household_kwh"],
+            label="Total household (kWh / half-hour)",
+            color="tab:brown",
+            linewidth=0.45,
+            alpha=0.9,
+        )
+        ax_top.set_ylabel("kWh")
+        ax_top.set_title("Household electricity — half-hourly use")
+        ax_top.legend(loc="upper right", fontsize=8)
+        ax_top.grid(True, alpha=0.2)
+
+        present = [(c, lab) for c, lab in hh_cols if c in df.columns and float(df[c].sum()) > 1e-12]
+        if present:
+            colors = ["#4c78a8", "#f58518", "#e45756", "#72b7b7", "#54a24b", "#b279a2"]
+            prev = np.zeros(len(df), dtype=float)
+            for i, (col, lab) in enumerate(present):
+                inc = df[col].to_numpy(dtype=float)
+                cur = prev + np.cumsum(inc)
+                ax_bot.fill_between(
+                    x,
+                    prev,
+                    cur,
+                    label=lab,
+                    alpha=0.55,
+                    color=colors[i % len(colors)],
+                    linewidth=0.0,
+                )
+                prev = cur
+        else:
+            ax_bot.plot(
+                x,
+                df["elec_household_kwh"].cumsum(),
+                label="Household total (cumulative kWh)",
+                color="tab:brown",
+                linewidth=1.0,
+            )
+        ax_bot.set_ylabel("Cumulative kWh")
+        ax_bot.set_title("Household electricity — cumulative by end-use category")
+        ax_bot.legend(loc="upper left", fontsize=8, ncol=2 if present else 1)
+        ax_bot.grid(True, alpha=0.2)
+        fig.tight_layout()
+        fig.savefig(os.path.join(out_dir, "household_electricity.png"), dpi=150)
+        plt.close(fig)
+
     # Net grid cash at each integer Agile import price (signed; export credits can make bins negative).
     from scipy.interpolate import PchipInterpolator
 
@@ -1274,6 +1421,28 @@ def save_plots(df: pd.DataFrame, out_dir: str, *, rolling_steps: int) -> None:
     fig.tight_layout()
     fig.savefig(os.path.join(out_dir, "price_vs_energy.png"), dpi=150)
     plt.close(fig)
+
+    # Split grid export: battery discharge to grid (high-price rule) vs PV surplus after charging.
+    _save_price_binned_export_split(
+        df,
+        out_dir,
+        kwh_col="grid_export_battery_cmd_kwh",
+        cred_col="export_credit_battery_cmd_gbp",
+        title="Commanded battery grid export vs integer Agile import price",
+        ylabel_cred="Export credit (£) — battery discharge × flat export tariff",
+        ylabel_kwh="Battery-commanded grid export (kWh, summed per price bin)",
+        fname="price_vs_battery_export.png",
+    )
+    _save_price_binned_export_split(
+        df,
+        out_dir,
+        kwh_col="grid_export_pv_direct_kwh",
+        cred_col="export_credit_pv_direct_gbp",
+        title="Solar direct grid export vs integer Agile import price",
+        ylabel_cred="Export credit (£) — PV surplus × flat export tariff",
+        ylabel_kwh="PV-direct grid export (kWh, summed per price bin)",
+        fname="price_vs_pv_direct_export.png",
+    )
 
     # PCM diagnostics (if present)
     if "pcm_mode" in df.columns and str(df["pcm_mode"].iloc[0]) != "disabled":
