@@ -139,13 +139,15 @@ Outputs:
 
 Same weather (`data/temperature_2025_30min.csv`), same Agile prices (`data/agile_2025.csv`), and `data/simulation_params.json` (PCM enabled vs stripped by `--no-pcm`). Totals are sums over the simulated year in each CSV.
 
-| Run | Electricity (kWh) | Cost (£) |
-|-----|--------------------:|----------:|
-| Baseline (no PCM) | 2198.0 | 443.29 |
-| With PCM + forecast planner | 2259.7 | 395.44 |
-| **Difference (PCM − baseline)** | **+61.7** | **−47.85** |
+| Run | Electricity (kWh) | Cost (£) | Effective price (p/kWh) |
+|-----|--------------------:|---------:|--------------------------:|
+| Baseline (no PCM) | 2198.0 | 443.29 | 20.17 |
+| With PCM + forecast planner | 2259.7 | 395.44 | 17.50 |
+| **Difference (PCM − baseline)** | **+61.7** | **−47.85** | **−2.67** |
 
-In this model, PCM cuts the annual bill by about **£48** (~**10.8%**) by shifting consumption to cheaper half-hours; metered electricity is about **+2.8%** higher than the baseline. Treat these as illustrative: they depend on the COP map, PCM parameters, hydraulics limits, and the default **3.0 kW** rated motor power when `heat_pump.rated_motor_power_kw` is still `null` in `simulation_params.json`.
+**Effective price** is the volume-weighted annual average: \((\sum \mathrm{cost\_gbp}) / (\sum \mathrm{elec\_kwh})) \times 100\) → **p/kWh equivalent** across all half-hours. It is **not** the arithmetic mean of the Agile tariff; it reflects when electricity was actually used.
+
+In this model, PCM cuts the annual bill by about **£48** (~**10.8%**) by shifting consumption to cheaper half-hours; metered electricity is about **+2.8%** higher than the baseline, and the effective price falls by about **2.7 p/kWh**. Treat these as illustrative: they depend on the COP map, PCM parameters, hydraulics limits, and the default **3.0 kW** rated motor power when `heat_pump.rated_motor_power_kw` is still `null` in `simulation_params.json`.
 
 #### Figures (same runs as the table)
 
